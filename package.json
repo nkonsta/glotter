@@ -1,6 +1,6 @@
 {
   "name": "translation-mgmt",
-  "version": "1.6.1",
+  "version": "1.7.0",
   "private": true,
   "scripts": {
     "dev": "next dev --turbopack",
@@ -11,6 +11,7 @@
     "test": "vitest run",
     "check:version": "node scripts/check-version.mjs",
     "tag:release": "node scripts/tag-release.mjs",
+    "bulk:import": "node scripts/bulk-import.mjs",
     "test:ai-smoke": "RUN_OPENAI_SMOKE=1 vitest run lib/ai/providers/openai.smoke.test.ts"
   },
   "dependencies": {
