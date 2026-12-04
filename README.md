@@ -162,6 +162,22 @@ database level by Row-Level Security, not just in the UI.
 - An optional fallback fills missing (`null` or absent) translations. Empty
   strings remain empty; with no fallback, missing values are omitted.
 
+### Bulk CLI import
+To seed or sync multiple projects and languages at once from a directory of `<project-folder>/<lang>.json` files (flat or nested JSON), use `scripts/bulk-import.mjs`:
+
+```bash
+# Preview changes without writing to Supabase
+npm run bulk:import -- /path/to/translations --dry-run
+
+# Create/update projects with explicit folder-to-project name mappings
+npm run bulk:import -- /path/to/translations \
+  --mode replace \
+  --map "apro=Apro Mobile React" \
+  --map "patrol=QR-Patrol Mobile React"
+```
+
+Reads `NEXT_PUBLIC_SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` from the environment (falling back to `.env.local` or `.env`). Supports `--mode merge|replace|add-only`, `--map-file <json>`, `--only <folders>`, `--language-names auto|none`, and `--dry-run`. Run `npm run bulk:import -- --help` for all options.
+
 ### Export API (CI, build scripts, apps)
 Receivers can download translations themselves instead of waiting for a manual
 export. Project owners create read-only keys under **API keys…** in the project
