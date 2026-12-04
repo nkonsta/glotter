@@ -21,6 +21,7 @@ function createFakeSupabase(initialState = {}) {
     translation_keys: [...(initialState.translation_keys ?? [])],
     translations: [...(initialState.translations ?? [])],
   };
+  const orderedRangeCalls = [];
 
   function filterRows(table, filters) {
     return state[table].filter((row) =>
@@ -32,26 +33,35 @@ function createFakeSupabase(initialState = {}) {
     );
   }
 
-  function makeSelectBuilder(table, filters = [], rangeBounds = null) {
-    const builder = {
+  function makeSelectBuilder(table, filters = [], rangeBounds = null, orderSpec = null) {
+    return {
       eq(col, val) {
-        return makeSelectBuilder(table, [...filters, { op: 'eq', col, val }], rangeBounds);
+        return makeSelectBuilder(table, [...filters, { op: 'eq', col, val }], rangeBounds, orderSpec);
       },
       in(col, val) {
-        return makeSelectBuilder(table, [...filters, { op: 'in', col, val }], rangeBounds);
+        return makeSelectBuilder(table, [...filters, { op: 'in', col, val }], rangeBounds, orderSpec);
+      },
+      order(col, opts = {}) {
+        return makeSelectBuilder(table, filters, rangeBounds, { col, ascending: opts.ascending !== false });
       },
       range(from, to) {
-        return makeSelectBuilder(table, filters, [from, to]);
+        orderedRangeCalls.push({ table, hasOrder: Boolean(orderSpec), orderCol: orderSpec?.col ?? null });
+        return makeSelectBuilder(table, filters, [from, to], orderSpec);
       },
       then(resolve) {
-        let rows = filterRows(table, filters);
+        let rows = filterRows(table, filters).map((row) => ({ ...row }));
+        if (orderSpec) {
+          rows.sort((a, b) => {
+            const cmp = String(a[orderSpec.col]).localeCompare(String(b[orderSpec.col]));
+            return orderSpec.ascending ? cmp : -cmp;
+          });
+        }
         if (rangeBounds) {
           rows = rows.slice(rangeBounds[0], rangeBounds[1] + 1);
         }
-        resolve({ data: rows.map((row) => ({ ...row })), error: null });
+        resolve({ data: rows, error: null });
       },
     };
-    return builder;
   }
 
   function makeDeleteBuilder(table, filters = []) {
@@ -80,6 +90,7 @@ function createFakeSupabase(initialState = {}) {
 
   return {
     state,
+    orderedRangeCalls,
     from(table) {
       return {
         select() {
@@ -142,19 +153,30 @@ describe('bulk-import helpers', () => {
     expect(map.get('nested.list')).toBe('["a","b"]');
   });
 
+  it('rejects duplicate flattened translation keys in either insertion order', () => {
+    expect(() => flattenJsonToMap({ a: { b: 'x' }, 'a.b': 'y' }, '', new Map(), 'en.json')).toThrow(
+      'Duplicate flattened translation key "a.b" in en.json',
+    );
+    expect(() => flattenJsonToMap({ 'a.b': 'y', a: { b: 'x' } }, '', new Map(), 'en.json')).toThrow(
+      'Duplicate flattened translation key "a.b" in en.json',
+    );
+  });
+
   it('resolves language names via Intl.DisplayNames', () => {
     expect(resolveLanguageName('en', 'auto')).toBe('English');
     expect(resolveLanguageName('el', 'auto')).toBe('Greek');
     expect(resolveLanguageName('en', 'none')).toBeNull();
   });
 
-  it('parses CLI flags and env files', () => {
+  it('parses CLI flags, validates options, and parses env files', () => {
     const args = parseCliArgs([
       '/tmp/trans',
       '--map', 'apro=Apro Mobile React',
       '--map', 'patrol=QR-Patrol Mobile React',
       '--only', 'apro,patrol',
       '--mode', 'replace',
+      '--prune-languages',
+      '--actor-id', '123e4567-e89b-12d3-a456-426614174000',
       '--chunk-size', '250',
       '--dry-run',
     ]);
@@ -163,8 +185,15 @@ describe('bulk-import helpers', () => {
     expect(args.map.get('patrol')).toBe('QR-Patrol Mobile React');
     expect([...args.only]).toEqual(['apro', 'patrol']);
     expect(args.mode).toBe('replace');
+    expect(args.pruneLanguages).toBe(true);
+    expect(args.actorId).toBe('123e4567-e89b-12d3-a456-426614174000');
     expect(args.chunkSize).toBe(250);
     expect(args.dryRun).toBe(true);
+
+    expect(() => parseCliArgs(['/tmp/trans', '--prune-languages'])).toThrow('--prune-languages can only be used with --mode replace');
+    expect(() => parseCliArgs(['/tmp/trans', '--allow-empty-replace'])).toThrow('--allow-empty-replace can only be used with --mode replace');
+    expect(() => parseCliArgs(['/tmp/trans', '--actor-id', 'not-a-uuid'])).toThrow('Invalid --actor-id');
+    expect(() => parseCliArgs(['/tmp/trans', '--mode', 'invalid'])).toThrow('Invalid --mode');
 
     expect(parseEnvContent('# comment\nFOO="bar"\nBAZ=\'qux\'\nPLAIN=123\n')).toEqual({
       FOO: 'bar',
@@ -173,7 +202,7 @@ describe('bulk-import helpers', () => {
     });
   });
 
-  it('scans a directory of project folders and applies map overrides', () => {
+  it('scans a directory of project folders, applies map overrides, and rejects invalid files or map typos', () => {
     const root = mkdtempSync(join(tmpdir(), 'glotter-bulk-'));
     try {
       mkdirSync(join(root, 'apro'));
@@ -189,6 +218,13 @@ describe('bulk-import helpers', () => {
       expect(specs.map((s) => s.projectName)).toEqual(['Apro Mobile React', 'Brinks Mobile React']);
       expect(specs[1].languages.map((l) => `${l.code}:${l.name}`)).toEqual(['el:Greek', 'en:English']);
       expect(specs[1].allKeys).toEqual(['a.b']);
+
+      expect(() =>
+        scanTranslationsDirectory(root, { nameMap: new Map([['aprp', 'Apro Mobile React']]) }),
+      ).toThrow('Mapped folder "aprp" was not found');
+
+      writeFileSync(join(root, 'apro', 'package.json'), JSON.stringify({ name: 'stray' }));
+      expect(() => scanTranslationsDirectory(root)).toThrow('Unexpected JSON filename "package.json"');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -218,17 +254,64 @@ describe('syncProjectToSupabase', () => {
     expect(fake.state.translations).toHaveLength(2);
   });
 
-  it('replaces an existing project, fills missing language names, and prunes stale keys', async () => {
+  it('skips unchanged rows in merge mode, preserving updated_by and updated_at', async () => {
+    const fake = createFakeSupabase({
+      projects: [{ id: 'proj-1', name: 'Demo' }],
+      project_languages: [{ id: 'lang-en', project_id: 'proj-1', language_code: 'en', language_name: 'English', is_active: true }],
+      translation_keys: [
+        { id: 'key-same', project_id: 'proj-1', key: 'same' },
+        { id: 'key-change', project_id: 'proj-1', key: 'change' },
+        { id: 'key-extra', project_id: 'proj-1', key: 'extra' },
+      ],
+      translations: [
+        { id: 'tr-1', key_id: 'key-same', project_language_id: 'lang-en', value: 'Unchanged', updated_by: 'user-original', updated_at: '2026-01-01T00:00:00Z' },
+        { id: 'tr-2', key_id: 'key-change', project_language_id: 'lang-en', value: 'Old', updated_by: 'user-original', updated_at: '2026-01-01T00:00:00Z' },
+        { id: 'tr-3', key_id: 'key-extra', project_language_id: 'lang-en', value: 'Keep extra', updated_by: 'user-original', updated_at: '2026-01-01T00:00:00Z' },
+      ],
+    });
+
+    const spec = {
+      folder: 'demo',
+      projectName: 'Demo',
+      languages: [
+        { code: 'en', name: 'English', entries: new Map([['same', 'Unchanged'], ['change', 'New'], ['added', 'Fresh']]) },
+      ],
+      allKeys: ['added', 'change', 'same'],
+    };
+
+    const summary = await syncProjectToSupabase(fake, spec, { mode: 'merge' });
+    expect(summary.translationsUpserted).toBe(2);
+    expect(summary.translationsSkipped).toBe(1);
+    expect(summary.keysDeleted).toBe(0);
+
+    const untouched = fake.state.translations.find((t) => t.key_id === 'key-same');
+    expect(untouched.updated_by).toBe('user-original');
+    expect(untouched.updated_at).toBe('2026-01-01T00:00:00Z');
+
+    const changed = fake.state.translations.find((t) => t.key_id === 'key-change');
+    expect(changed.value).toBe('New');
+    expect(fake.state.translation_keys.map((k) => k.key)).toContain('extra');
+  });
+
+  it('replaces an existing project, fills missing language names, prunes stale keys and per-language stale rows, and supports --prune-languages', async () => {
     const fake = createFakeSupabase({
       projects: [{ id: 'proj-1', name: 'QR-Patrol Mobile React' }],
-      project_languages: [{ id: 'lang-en', project_id: 'proj-1', language_code: 'en', language_name: null, is_active: true }],
+      project_languages: [
+        { id: 'lang-en', project_id: 'proj-1', language_code: 'en', language_name: null, is_active: true },
+        { id: 'lang-fr', project_id: 'proj-1', language_code: 'fr', language_name: 'French', is_active: true },
+        { id: 'lang-de', project_id: 'proj-1', language_code: 'de', language_name: 'German', is_active: true },
+      ],
       translation_keys: [
         { id: 'key-keep', project_id: 'proj-1', key: 'keep.key' },
+        { id: 'key-only-en', project_id: 'proj-1', key: 'only.en' },
         { id: 'key-stale', project_id: 'proj-1', key: 'stale.key' },
       ],
       translations: [
-        { id: 'tr-1', key_id: 'key-keep', project_language_id: 'lang-en', value: 'Old value' },
-        { id: 'tr-2', key_id: 'key-stale', project_language_id: 'lang-en', value: 'Stale value' },
+        { id: 'tr-1', key_id: 'key-keep', project_language_id: 'lang-en', value: 'Same', updated_by: 'user-1' },
+        { id: 'tr-2', key_id: 'key-only-en', project_language_id: 'lang-en', value: 'English only' },
+        { id: 'tr-3', key_id: 'key-only-en', project_language_id: 'lang-fr', value: 'Removed from fr' },
+        { id: 'tr-4', key_id: 'key-stale', project_language_id: 'lang-en', value: 'Stale value' },
+        { id: 'tr-5', key_id: 'key-keep', project_language_id: 'lang-de', value: 'Alt' },
       ],
     });
 
@@ -236,29 +319,54 @@ describe('syncProjectToSupabase', () => {
       folder: 'patrol',
       projectName: 'QR-Patrol Mobile React',
       languages: [
-        { code: 'en', name: 'English', entries: new Map([['keep.key', 'New value'], ['new.key', 'Added']]) },
+        { code: 'en', name: 'English', entries: new Map([['keep.key', 'Same'], ['only.en', 'English only'], ['new.key', 'Added']]) },
         { code: 'fr', name: 'French', entries: new Map([['keep.key', 'Nouvelle valeur'], ['new.key', 'Ajouté']]) },
       ],
-      allKeys: ['keep.key', 'new.key'],
+      allKeys: ['keep.key', 'new.key', 'only.en'],
     };
 
-    const drySummary = await syncProjectToSupabase(fake, spec, { mode: 'replace', dryRun: true });
+    const drySummary = await syncProjectToSupabase(fake, spec, { mode: 'replace', pruneLanguages: true, dryRun: true });
     expect(drySummary.projectAction).toBe('reuse');
-    expect(drySummary.languagesAdded).toBe(1);
     expect(drySummary.languagesUpdated).toBe(1);
+    expect(drySummary.languagesPruned).toBe(1);
     expect(drySummary.keysAdded).toBe(1);
     expect(drySummary.keysDeleted).toBe(1);
-    expect(fake.state.translation_keys).toHaveLength(2); // dry-run mutated nothing
+    expect(drySummary.translationsUpserted).toBe(3); // new.key (en) + keep.key & new.key (fr)
+    expect(drySummary.translationsSkipped).toBe(2); // keep.key & only.en (en) unchanged
+    expect(drySummary.staleTranslationsDeleted).toBe(1); // only.en removed from fr
+    expect(fake.state.translation_keys).toHaveLength(3); // dry-run mutated nothing
 
-    const summary = await syncProjectToSupabase(fake, spec, { mode: 'replace' });
+    const summary = await syncProjectToSupabase(fake, spec, { mode: 'replace', pruneLanguages: true });
+    expect(summary.languagesPruned).toBe(1);
     expect(summary.keysDeleted).toBe(1);
-    expect(summary.translationsUpserted).toBe(4);
-    expect(fake.state.translation_keys.map((k) => k.key).sort()).toEqual(['keep.key', 'new.key']);
+    expect(summary.translationsUpserted).toBe(3);
+    expect(summary.translationsSkipped).toBe(2);
+    expect(summary.staleTranslationsDeleted).toBe(1);
+    expect(fake.state.project_languages.map((l) => l.language_code).sort()).toEqual(['en', 'fr']);
     expect(fake.state.project_languages.find((l) => l.language_code === 'en').language_name).toBe('English');
-    expect(fake.state.translations).toHaveLength(4);
-    expect(
-      fake.state.translations.find((t) => t.key_id === 'key-keep' && t.project_language_id === 'lang-en').value,
-    ).toBe('New value');
+    expect(fake.state.translation_keys.map((k) => k.key).sort()).toEqual(['keep.key', 'new.key', 'only.en']);
+    expect(fake.state.translations).toHaveLength(5);
+    expect(fake.state.translations.find((t) => t.key_id === 'key-keep' && t.project_language_id === 'lang-en').updated_by).toBe('user-1');
+    expect(fake.state.translations.find((t) => t.key_id === 'key-only-en' && t.project_language_id === 'lang-fr')).toBeUndefined();
+  });
+
+  it('refuses zero-key replace unless allowEmptyReplace is set', async () => {
+    const fake = createFakeSupabase({
+      projects: [{ id: 'proj-1', name: 'Demo' }],
+      translation_keys: [{ id: 'key-1', project_id: 'proj-1', key: 'k1' }],
+    });
+    const emptySpec = {
+      folder: 'demo',
+      projectName: 'Demo',
+      languages: [{ code: 'en', name: 'English', entries: new Map() }],
+      allKeys: [],
+    };
+
+    await expect(syncProjectToSupabase(fake, emptySpec, { mode: 'replace' })).rejects.toThrow(
+      'Refusing to run replace mode with 0 keys',
+    );
+    const allowed = await syncProjectToSupabase(fake, emptySpec, { mode: 'replace', allowEmptyReplace: true });
+    expect(allowed.keysDeleted).toBe(1);
   });
 
   it('preserves existing translations in add-only mode', async () => {
@@ -282,5 +390,43 @@ describe('syncProjectToSupabase', () => {
     expect(summary.translationsUpserted).toBe(1);
     expect(summary.translationsSkipped).toBe(1);
     expect(fake.state.translations.find((t) => t.key_id === 'key-1').value).toBe('Keep me');
+  });
+
+  it('orders every paginated query by id across >1000 rows', async () => {
+    const existingKeys = [];
+    const existingTranslations = [];
+    const entries = new Map();
+    for (let i = 0; i < 1205; i++) {
+      const id = `key-${String(i).padStart(4, '0')}`;
+      const key = `k.${i}`;
+      existingKeys.push({ id, project_id: 'proj-1', key });
+      existingTranslations.push({
+        id: `tr-${String(i).padStart(4, '0')}`,
+        key_id: id,
+        project_language_id: 'lang-en',
+        value: `val-${i}`,
+      });
+      entries.set(key, i === 1204 ? 'changed-val' : `val-${i}`);
+    }
+
+    const fake = createFakeSupabase({
+      projects: [{ id: 'proj-1', name: 'Large' }],
+      project_languages: [{ id: 'lang-en', project_id: 'proj-1', language_code: 'en', language_name: 'English', is_active: true }],
+      translation_keys: existingKeys,
+      translations: existingTranslations,
+    });
+
+    const spec = {
+      folder: 'large',
+      projectName: 'Large',
+      languages: [{ code: 'en', name: 'English', entries }],
+      allKeys: Array.from(entries.keys()).sort(),
+    };
+
+    const summary = await syncProjectToSupabase(fake, spec, { mode: 'merge' });
+    expect(summary.translationsUpserted).toBe(1);
+    expect(summary.translationsSkipped).toBe(1204);
+    expect(fake.orderedRangeCalls.length).toBeGreaterThan(4);
+    expect(fake.orderedRangeCalls.every((call) => call.hasOrder && call.orderCol === 'id')).toBe(true);
   });
 });

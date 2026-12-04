@@ -5,6 +5,8 @@ import { createClient } from '@supabase/supabase-js';
 
 const VALID_MODES = new Set(['merge', 'replace', 'add-only']);
 const VALID_LANGUAGE_NAME_MODES = new Set(['auto', 'none']);
+const LANGUAGE_CODE_RE = /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DEFAULT_CHUNK_SIZE = 500;
 const MAX_CHUNK_SIZE = 1000;
 const IN_FILTER_CHUNK_SIZE = 100;
@@ -28,15 +30,19 @@ export function normalizeLeafValue(value) {
   return String(value);
 }
 
-export function flattenJsonToMap(input, prefix = '', out = new Map()) {
+export function flattenJsonToMap(input, prefix = '', out = new Map(), sourceLabel = null) {
   if (typeof input !== 'object' || input === null || Array.isArray(input)) {
     return out;
   }
   for (const [key, value] of Object.entries(input)) {
     const nextKey = prefix ? `${prefix}.${key}` : key;
     if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
-      flattenJsonToMap(value, nextKey, out);
+      flattenJsonToMap(value, nextKey, out, sourceLabel);
     } else {
+      if (out.has(nextKey)) {
+        const location = sourceLabel ? ` in ${sourceLabel}` : '';
+        throw new Error(`Duplicate flattened translation key "${nextKey}"${location}.`);
+      }
       out.set(nextKey, normalizeLeafValue(value));
     }
   }
@@ -116,6 +122,7 @@ export function parseCliArgs(argv) {
     chunkSize: DEFAULT_CHUNK_SIZE,
     actorId: null,
     pruneLanguages: false,
+    allowEmptyReplace: false,
     dryRun: false,
     help: false,
   };
@@ -132,6 +139,10 @@ export function parseCliArgs(argv) {
     }
     if (arg === '--prune-languages') {
       options.pruneLanguages = true;
+      continue;
+    }
+    if (arg === '--allow-empty-replace') {
+      options.allowEmptyReplace = true;
       continue;
     }
 
@@ -210,7 +221,11 @@ export function parseCliArgs(argv) {
     }
 
     if (arg === '--actor-id') {
-      options.actorId = requireValue('--actor-id').trim();
+      const actorId = requireValue('--actor-id').trim();
+      if (!UUID_RE.test(actorId)) {
+        throw new Error(`Invalid --actor-id "${actorId}". Expected a UUID.`);
+      }
+      options.actorId = actorId;
       continue;
     }
 
@@ -222,6 +237,14 @@ export function parseCliArgs(argv) {
       throw new Error(`Unexpected positional argument: ${arg}`);
     }
     options.dir = arg;
+  }
+
+  if (options.pruneLanguages && options.mode !== 'replace') {
+    throw new Error('--prune-languages can only be used with --mode replace.');
+  }
+
+  if (options.allowEmptyReplace && options.mode !== 'replace') {
+    throw new Error('--allow-empty-replace can only be used with --mode replace.');
   }
 
   return options;
@@ -259,13 +282,20 @@ export function scanTranslationsDirectory(rootDir, { nameMap = new Map(), only =
     .filter((entry) => statSync(join(resolvedRoot, entry)).isDirectory())
     .sort((a, b) => a.localeCompare(b));
 
+  const folderSet = new Set(folderNames);
+  for (const mappedFolder of nameMap.keys()) {
+    if (!folderSet.has(mappedFolder)) {
+      throw new Error(`Mapped folder "${mappedFolder}" was not found inside ${resolvedRoot}.`);
+    }
+  }
+
   const selectedFolders = only
     ? folderNames.filter((name) => only.has(name))
     : folderNames;
 
   if (only) {
     for (const requested of only) {
-      if (!folderNames.includes(requested)) {
+      if (!folderSet.has(requested)) {
         throw new Error(`Folder "${requested}" listed in --only was not found inside ${resolvedRoot}.`);
       }
     }
@@ -283,24 +313,33 @@ export function scanTranslationsDirectory(rootDir, { nameMap = new Map(), only =
 
     const projectName = nameMap.get(folder) ?? folder;
     const languages = [];
+    const seenLanguageCodes = new Set();
     const allKeys = new Set();
 
     for (const file of jsonFiles) {
+      const filePath = join(folderPath, file);
       const code = basename(file, extname(file)).trim().toLowerCase();
-      if (!code) {
-        throw new Error(`Empty language code derived from file ${join(folderPath, file)}.`);
+      if (!LANGUAGE_CODE_RE.test(code)) {
+        throw new Error(
+          `Unexpected JSON filename "${file}" in ${folderPath}: "${code}" is not a valid language code (expected e.g. en.json or pt-br.json).`,
+        );
       }
-      const rawText = readFileSync(join(folderPath, file), 'utf8');
+      if (seenLanguageCodes.has(code)) {
+        throw new Error(`Duplicate language code "${code}" found in ${folderPath}.`);
+      }
+      seenLanguageCodes.add(code);
+
+      const rawText = readFileSync(filePath, 'utf8');
       let parsed;
       try {
         parsed = JSON.parse(rawText);
       } catch (err) {
-        throw new Error(`Failed to parse JSON file ${join(folderPath, file)}: ${err.message}`);
+        throw new Error(`Failed to parse JSON file ${filePath}: ${err.message}`);
       }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error(`Translation file must contain a JSON object: ${join(folderPath, file)}`);
+        throw new Error(`Translation file must contain a JSON object: ${filePath}`);
       }
-      const entries = flattenJsonToMap(parsed);
+      const entries = flattenJsonToMap(parsed, '', new Map(), filePath);
       for (const key of entries.keys()) {
         allKeys.add(key);
       }
@@ -342,9 +381,20 @@ export async function syncProjectToSupabase(supabase, projectSpec, options = {})
     chunkSize = DEFAULT_CHUNK_SIZE,
     actorId = null,
     pruneLanguages = false,
+    allowEmptyReplace = false,
     dryRun = false,
     log = () => {},
   } = options;
+
+  if (pruneLanguages && mode !== 'replace') {
+    throw new Error('pruneLanguages can only be used with mode="replace".');
+  }
+
+  if (mode === 'replace' && projectSpec.allKeys.length === 0 && !allowEmptyReplace) {
+    throw new Error(
+      `Refusing to run replace mode with 0 keys for "${projectSpec.projectName}" (from ${projectSpec.folder}/). Pass --allow-empty-replace to confirm deleting all keys.`,
+    );
+  }
 
   const { data: matchingProjects, error: projectLookupError } = await supabase
     .from('projects')
@@ -378,6 +428,7 @@ export async function syncProjectToSupabase(supabase, projectSpec, options = {})
           .from('project_languages')
           .select('id, language_code, language_name, is_active')
           .eq('project_id', project.id)
+          .order('id', { ascending: true })
           .range(from, to),
       )
     : [];
@@ -442,6 +493,7 @@ export async function syncProjectToSupabase(supabase, projectSpec, options = {})
             .select('id, language_code')
             .eq('project_id', project.id)
             .eq('is_active', true)
+            .order('id', { ascending: true })
             .range(from, to),
         )
       : existingLanguages;
@@ -456,6 +508,7 @@ export async function syncProjectToSupabase(supabase, projectSpec, options = {})
           .from('translation_keys')
           .select('id, key')
           .eq('project_id', project.id)
+          .order('id', { ascending: true })
           .range(from, to),
       )
     : [];
@@ -497,9 +550,10 @@ export async function syncProjectToSupabase(supabase, projectSpec, options = {})
     }
   }
 
-  let existingValuesByLangAndKey = null;
-  if (project && (mode === 'add-only' || mode === 'replace')) {
-    existingValuesByLangAndKey = new Map();
+  // Fetch existing translation values for all modes when updating an existing project
+  // so unchanged rows are skipped (preserving updated_by / updated_at).
+  const existingValuesByLangAndKey = new Map();
+  if (project) {
     const targetLangIds = projectSpec.languages
       .map((lang) => langIdByCode.get(lang.code))
       .filter(Boolean);
@@ -508,8 +562,9 @@ export async function syncProjectToSupabase(supabase, projectSpec, options = {})
       const rows = await fetchAllRows((from, to) =>
         supabase
           .from('translations')
-          .select('key_id, value')
+          .select('id, key_id, value')
           .eq('project_language_id', langId)
+          .order('id', { ascending: true })
           .range(from, to),
       );
       const map = new Map();
@@ -535,15 +590,24 @@ export async function syncProjectToSupabase(supabase, projectSpec, options = {})
 
   for (const lang of projectSpec.languages) {
     const langId = langIdByCode.get(lang.code) ?? null;
-    const existingForLang = langId ? existingValuesByLangAndKey?.get(langId) : null;
+    const existingForLang = langId ? existingValuesByLangAndKey.get(langId) : null;
     const rowsToUpsert = [];
 
     for (const [key, value] of lang.entries.entries()) {
       const keyId = keyIdByKey.get(key) ?? null;
-      if (mode === 'add-only' && keyId && existingForLang && existingForLang.get(keyId) != null) {
+      const hasExisting = Boolean(keyId && existingForLang && existingForLang.has(keyId));
+      const existingValue = hasExisting ? existingForLang.get(keyId) : undefined;
+
+      if (mode === 'add-only' && hasExisting && existingValue != null) {
         translationsSkipped += 1;
         continue;
       }
+
+      if (hasExisting && existingValue === value) {
+        translationsSkipped += 1;
+        continue;
+      }
+
       translationsToWrite += 1;
       if (!dryRun) {
         if (!keyId || !langId) {
@@ -620,9 +684,17 @@ export function formatSummaryLine(summary, dryRun) {
     `${prefix}${actionLabel} "${summary.projectName}" (from ${summary.folder}/)`,
     `langs=${summary.languagesTotal} (+${summary.languagesAdded}${summary.languagesUpdated ? `, ~${summary.languagesUpdated}` : ''}${summary.languagesPruned ? `, -${summary.languagesPruned}` : ''})`,
     `keys=${summary.keysTotal} (+${summary.keysAdded}${summary.keysDeleted ? `, -${summary.keysDeleted}` : ''})`,
-    `translations=${summary.translationsUpserted}${summary.translationsSkipped ? ` (skipped ${summary.translationsSkipped})` : ''}${summary.staleTranslationsDeleted ? ` (deleted ${summary.staleTranslationsDeleted})` : ''}`,
+    `translations=${summary.translationsUpserted}${summary.translationsSkipped ? ` (unchanged/skipped ${summary.translationsSkipped})` : ''}${summary.staleTranslationsDeleted ? ` (deleted ${summary.staleTranslationsDeleted})` : ''}`,
   ];
   return parts.join(' | ');
+}
+
+function formatSupabaseTarget(url) {
+  try {
+    return new URL(url).host;
+  } catch {
+    return '(invalid URL)';
+  }
 }
 
 function printUsage() {
@@ -636,12 +708,13 @@ Options:
   --map-file <path>            JSON file mapping folder names to project names
   --only <a,b,...>             Import only the listed subfolder names
   --mode <merge|replace|add-only>
-                               merge (default): upsert keys & values, keep extra keys
-                               replace: upsert keys & values, delete stale keys/values
+                               merge (default): upsert new/changed values, keep extra keys
+                               replace: upsert new/changed values, delete stale keys/values
                                add-only: insert only missing keys/values
   --language-names <auto|none> auto (default): derive English names via Intl.DisplayNames
                                none: leave language_name null
   --prune-languages            In replace mode, also delete DB languages absent from folder
+  --allow-empty-replace        In replace mode, allow deleting all keys when files are empty
   --actor-id <uuid>            Optional auth.users UUID recorded in translations.updated_by
   --chunk-size <n>             Upsert batch size (1-${MAX_CHUNK_SIZE}, default ${DEFAULT_CHUNK_SIZE})
   --env-file <path>            Env file to load Supabase credentials from (default: .env.local, .env)
@@ -685,7 +758,7 @@ async function main() {
   });
 
   console.log(
-    `${options.dryRun ? '[dry-run] ' : ''}Found ${projectSpecs.length} project(s) in ${resolve(options.dir)} (mode=${options.mode})`,
+    `${options.dryRun ? '[dry-run] ' : ''}Target Supabase: ${formatSupabaseTarget(supabaseUrl)} | Found ${projectSpecs.length} project(s) in ${resolve(options.dir)} (mode=${options.mode})`,
   );
 
   let totalTranslations = 0;
@@ -695,6 +768,7 @@ async function main() {
       chunkSize: options.chunkSize,
       actorId: options.actorId,
       pruneLanguages: options.pruneLanguages,
+      allowEmptyReplace: options.allowEmptyReplace,
       dryRun: options.dryRun,
       log: (item) => console.log(formatSummaryLine(item, options.dryRun)),
     });

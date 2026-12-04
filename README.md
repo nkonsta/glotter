@@ -169,14 +169,15 @@ To seed or sync multiple projects and languages at once from a directory of `<pr
 # Preview changes without writing to Supabase
 npm run bulk:import -- /path/to/translations --dry-run
 
-# Create/update projects with explicit folder-to-project name mappings
+# Create/update projects with explicit folder-to-project name mappings (default mode: merge)
 npm run bulk:import -- /path/to/translations \
-  --mode replace \
   --map "apro=Apro Mobile React" \
   --map "patrol=QR-Patrol Mobile React"
 ```
 
 Reads `NEXT_PUBLIC_SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` from the environment (falling back to `.env.local` or `.env`). Supports `--mode merge|replace|add-only`, `--map-file <json>`, `--only <folders>`, `--language-names auto|none`, and `--dry-run`. Run `npm run bulk:import -- --help` for all options.
+
+> **Warning:** `--mode replace` deletes project keys that are absent from the imported folder across **all** languages in that project (including languages not present in the folder). Preview with `--dry-run` first.
 
 ### Export API (CI, build scripts, apps)
 Receivers can download translations themselves instead of waiting for a manual
