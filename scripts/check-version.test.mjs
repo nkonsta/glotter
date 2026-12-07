@@ -10,16 +10,25 @@ function lockfile(version) {
   return { version, packages: { '': { version } } };
 }
 
-describe('required version bump', () => {
+describe('version check', () => {
   it.each(['1.5.1', '1.6.0', '2.0.0', '1.10.0'])(
     'accepts a higher version: %s',
     (version) => expect(checkVersionBump({ version: '1.5.0' }, { version }, lockfile(version))).toContain(version),
   );
 
-  it.each(['1.5.0', '1.4.9', '1.5.0+build.2', '1.5.0-rc.1'])(
-    'rejects an unchanged or lower version: %s',
-    (version) => expect(() => checkVersionBump({ version: '1.5.0' }, { version }, lockfile(version))).toThrow('must be greater'),
+  it.each(['1.5.0', '1.5.0+build.2'])(
+    'accepts an unchanged version: %s',
+    (version) => expect(checkVersionBump({ version }, { version }, lockfile(version))).toContain('unchanged'),
   );
+
+  it.each(['1.4.9', '1.5.0-rc.1'])(
+    'rejects a lower version: %s',
+    (version) => expect(() => checkVersionBump({ version: '1.5.0' }, { version }, lockfile(version))).toThrow('must be greater than or equal to'),
+  );
+
+  it('rejects a build-metadata-only change', () => {
+    expect(() => checkVersionBump({ version: '1.5.0' }, { version: '1.5.0+build.2' }, lockfile('1.5.0+build.2'))).toThrow('only changes build metadata');
+  });
 
   it.each([undefined, 123, 'latest', '1.5', '01.5.1', ' 1.5.1 ', 'v1.5.1'])(
     'rejects an invalid proposed version: %s',
@@ -43,11 +52,11 @@ describe('required version bump', () => {
     expect(() => checkVersionBump({ version: '1.5.0' }, { version: '1.5.1' }, lock)).toThrow('package-lock.json');
   });
 
-  it('rejects a duplicate bump after main advances', () => {
-    expect(() => checkVersionBump({ version: '1.5.1' }, { version: '1.5.1' }, lockfile('1.5.1'))).toThrow('must be greater');
+  it('rejects an inconsistent lockfile even when the version is unchanged', () => {
+    expect(() => checkVersionBump({ version: '1.5.1' }, { version: '1.5.1' }, lockfile('1.5.0'))).toThrow('package-lock.json');
   });
 
-  it('checks a real Git base ref and returns failure for a missing base', () => {
+  it('checks a real Git base ref and returns failure for downgrades or a missing base', () => {
     const directory = mkdtempSync(join(tmpdir(), 'glotter-version-'));
     const script = fileURLToPath(new URL('./check-version.mjs', import.meta.url));
     const git = (...args) => execFileSync('git', args, { cwd: directory, stdio: 'pipe' });
@@ -64,6 +73,11 @@ describe('required version bump', () => {
       expect(run('HEAD').status).toBe(0);
 
       writePackage('1.5.0');
+      writeFileSync(join(directory, 'package-lock.json'), JSON.stringify(lockfile('1.5.0')));
+      expect(run('HEAD').status).toBe(0);
+
+      writePackage('1.4.9');
+      writeFileSync(join(directory, 'package-lock.json'), JSON.stringify(lockfile('1.4.9')));
       expect(run('HEAD').status).toBe(1);
       expect(run('missing-ref').status).toBe(1);
     } finally {
