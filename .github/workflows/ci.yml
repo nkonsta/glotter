@@ -33,7 +33,7 @@ jobs:
 
       - run: npm test -- scripts/check-version.test.mjs scripts/tag-release.test.mjs
 
-      - name: Require a version greater than the PR base
+      - name: Require a version greater than or equal to the PR base
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
