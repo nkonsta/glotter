@@ -39,31 +39,33 @@ Environment setup:
   - Notes about any DB/schema changes or new environment variables.
 
 ## Application Versioning
-- Every PR targeting `main`, including documentation and dependency updates,
-  must increase the application version above the current version on `main`.
-- Run `npm version patch --no-git-tag-version` for fixes and maintenance;
-  use `minor` for new features or `major` for breaking changes. Commit both
-  `package.json` and `package-lock.json`. Do not create a release tag on the
-  PR branch when bumping the version.
+- Every PR targeting `main` (including Dependabot and other PRs) must have an
+  application version greater than or equal to (`>=`) the current version on
+  `main`. Downgrades and build-metadata-only changes are rejected.
+- When releasing a new version, run `npm version patch --no-git-tag-version`
+  for fixes and maintenance, `minor` for new features, or `major` for breaking
+  changes, and commit both `package.json` and `package-lock.json`. Do not
+  create a release tag on the PR branch when bumping the version.
 - Fetch `origin/main`, then run `npm run check:version` before submitting or
   merging a PR. Run `npm test -- scripts/check-version.test.mjs` when changing
   version enforcement.
-- CI's `Version check` requires a higher semantic version and matching root
-  versions in the lockfile. Versions must not contain whitespace padding or a
-  `v` prefix. Build-metadata-only changes do not count.
+- CI's `Version check` requires a semantic version `>=` `main` (no downgrades,
+  no whitespace padding, no `v` prefix, no build-metadata-only changes) and
+  matching root versions in `package-lock.json`.
 - `main` requires PRs, passing `verify` and `Version check` checks, and branches
-  to be up to date. These protections also apply to administrators. If another
-  PR merges first, update from `main` and bump again if the version is no longer
-  higher. Never bypass the checks to merge a duplicate version.
+  to be up to date. These protections also apply to administrators.
 - The dashboard reads its displayed version from `package.json`; see the
   README's "Version bumps for pull requests" section for contributor steps.
 - After each merge to `main`, the `Release tag` workflow automatically creates
   and pushes an annotated tag matching `package.json` (e.g. `1.5.1`, without a
-  `v` prefix) on that exact merged commit. It runs independently of CI so a
-  later merge cannot cancel tagging of an earlier version.
+  `v` prefix) when a new version is merged. When a merge keeps the same version
+  as its parent and that tag already exists, the workflow skips tagging cleanly
+  without moving the existing tag. It runs independently of CI so a later merge
+  cannot cancel tagging of an earlier version.
 - Do not manually tag PR commits, move existing release tags, or force-push
-  tags. A rerun skips a tag already on the correct commit and fails if the tag
-  points elsewhere. Diagnose a failed `Release tag` run before retrying it.
+  tags. A rerun skips a tag already on the correct commit and fails if a
+  changed version collides with a tag pointing elsewhere. Diagnose a failed
+  `Release tag` run before retrying it.
 - Run `npm test -- scripts/tag-release.test.mjs` when changing tag automation.
   `npm run tag:release -- <commit>` creates and pushes a real tag; only use it
   for an authorized release commit on `main` when recovering a failed run.

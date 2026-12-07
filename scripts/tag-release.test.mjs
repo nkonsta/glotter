@@ -70,13 +70,26 @@ describe('release tag automation', () => {
     expect(git('ls-remote', '--tags', 'origin')).toBe(before);
   });
 
-  it.each(['annotated', 'lightweight'])('refuses to move an existing %s tag', (type) => {
+  it.each(['annotated', 'lightweight'])('skips without moving an existing %s tag when version is unchanged from parent', (type) => {
     commitVersion('1.5.1', 'original');
     if (type === 'annotated') git('tag', '-a', '1.5.1', '-m', 'Existing release');
     else git('tag', '1.5.1');
     git('push', 'origin', 'refs/tags/1.5.1');
     const before = git('ls-remote', '--tags', 'origin');
-    commitVersion('1.5.1', 'different commit');
+    commitVersion('1.5.1', 'unchanged follow-up commit');
+    const result = run();
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('unchanged from parent');
+    expect(git('ls-remote', '--tags', 'origin')).toBe(before);
+  });
+
+  it.each(['annotated', 'lightweight'])('refuses to move an existing %s tag when version changed to a conflicting tag', (type) => {
+    commitVersion('1.5.1', 'original');
+    if (type === 'annotated') git('tag', '-a', '1.5.2', '-m', 'Pre-existing tag');
+    else git('tag', '1.5.2');
+    git('push', 'origin', 'refs/tags/1.5.2');
+    const before = git('ls-remote', '--tags', 'origin');
+    commitVersion('1.5.2', 'conflicting bump');
     const result = run();
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('refusing to move');

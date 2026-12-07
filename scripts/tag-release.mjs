@@ -3,6 +3,21 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import semver from 'semver';
 
+function readParentVersion(git, commit) {
+  let parentCommit;
+  try {
+    parentCommit = git('rev-parse', '--verify', `${commit}^1^{commit}`);
+  } catch {
+    return null;
+  }
+  try {
+    const { version } = JSON.parse(git('show', `${parentCommit}:package.json`));
+    return typeof version === 'string' ? version : null;
+  } catch {
+    return null;
+  }
+}
+
 export function tagRelease(ref = 'HEAD') {
   const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
   const commit = git('rev-parse', '--verify', `${ref}^{commit}`);
@@ -22,10 +37,14 @@ export function tagRelease(ref = 'HEAD') {
   }));
   const existingCommit = refs.get(`${tagRef}^{}`) || refs.get(tagRef);
   if (existingCommit) {
-    if (existingCommit !== commit) {
-      throw new Error(`Tag ${version} already points to ${existingCommit}; refusing to move it to ${commit}.`);
+    if (existingCommit === commit) {
+      return `Tag ${version} already points to ${commit}; nothing to do.`;
     }
-    return `Tag ${version} already points to ${commit}; nothing to do.`;
+    const parentVersion = readParentVersion(git, commit);
+    if (parentVersion === version) {
+      return `Version ${version} unchanged from parent; existing tag on ${existingCommit} kept.`;
+    }
+    throw new Error(`Tag ${version} already points to ${existingCommit}; refusing to move it to ${commit}.`);
   }
 
   // Never force or replace a tag. A conflicting tag created concurrently
