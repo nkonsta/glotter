@@ -1,8 +1,9 @@
 # Manual Supabase backups
 
-Glotter currently uses manual logical database dumps. Backup automation is
-deliberately deferred until the desired schedule, retention, and storage
-location are agreed.
+This guide covers ad-hoc local logical database dumps and the full restore
+procedure. For unattended daily encrypted backups from a Linux VPS to
+Cloudflare R2, see
+[`automated-supabase-r2-backups.md`](./automated-supabase-r2-backups.md).
 
 Supabase recommends that Free Plan projects regularly export their data with
 `supabase db dump` and keep the result off-site. This procedure follows the
