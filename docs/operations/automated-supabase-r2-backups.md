@@ -213,7 +213,7 @@ sudo install -o root -g root -m 644 glotter-supabase-backup.timer /etc/systemd/s
 Edit `/etc/glotter-backup/backup.env` and fill in:
 
 - `GLOTTER_DB_URL` — Supabase **Session pooler** connection string (port `5432`, with any special password characters percent-encoded). Do **not** use Transaction pooler (`6543`).
-- `R2_BUCKET`, `R2_PREFIX`, `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`.
+- `R2_BUCKET`, `R2_PREFIX`, `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` (or, if using `R2_REMOTE` with a pre-configured `rclone.conf` instead of inline credentials, also set `RCLONE_CONFIG=/etc/glotter-backup/rclone.conf` with `root:glotter-backup` `640` permissions, because the systemd unit runs with `HOME=/tmp` and `PrivateTmp=yes`).
 - `AGE_PUBLIC_KEY` — the `age1...` public key from Step 2.
 - `HEARTBEAT_URL` (and optional `HEARTBEAT_FAIL_URL`) from Step 3.
 
@@ -267,8 +267,8 @@ You can download a file directly from **Cloudflare Dashboard → R2 → `glotter
 export RCLONE_CONFIG_R2_TYPE=s3
 export RCLONE_CONFIG_R2_PROVIDER=Cloudflare
 export RCLONE_CONFIG_R2_ENDPOINT="https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
-read -r -s 'RCLONE_CONFIG_R2_ACCESS_KEY_ID?R2 Access Key ID: '; printf '\n'
-read -r -s 'RCLONE_CONFIG_R2_SECRET_ACCESS_KEY?R2 Secret Access Key: '; printf '\n'
+printf 'R2 Access Key ID: '; read -r -s RCLONE_CONFIG_R2_ACCESS_KEY_ID; printf '\n'
+printf 'R2 Secret Access Key: '; read -r -s RCLONE_CONFIG_R2_SECRET_ACCESS_KEY; printf '\n'
 export RCLONE_CONFIG_R2_ACCESS_KEY_ID RCLONE_CONFIG_R2_SECRET_ACCESS_KEY
 
 # List available backups

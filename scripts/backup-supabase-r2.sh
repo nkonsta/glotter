@@ -154,6 +154,8 @@ cleanup() {
 }
 
 trap 'cleanup $?' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 tmp_parent="${BACKUP_TMP_PARENT:-${TMPDIR:-/tmp}}"
 mkdir -p "$tmp_parent"

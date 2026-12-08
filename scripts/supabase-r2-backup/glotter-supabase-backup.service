@@ -9,6 +9,8 @@ Type=oneshot
 User=glotter-backup
 Group=glotter-backup
 SupplementaryGroups=docker
+# HOME=/tmp with PrivateTmp=yes isolates caches; if using R2_REMOTE instead of
+# inline R2_* credentials, set a persistent RCLONE_CONFIG path in backup.env.
 Environment=HOME=/tmp
 EnvironmentFile=/etc/glotter-backup/backup.env
 ExecStart=/usr/local/bin/glotter-backup-supabase-r2.sh

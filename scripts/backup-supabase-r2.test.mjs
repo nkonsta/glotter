@@ -74,7 +74,7 @@ done
 case "$mode" in
   roles)
     printf 'CREATE ROLE app_role;\\n' > "$file_path"
-    ;;
+${options.sigtermOnDump ? '    kill -TERM "$PPID"\n    exit 0\n' : ''}    ;;
   schema)
     printf 'CREATE TABLE public.projects (id int);\\n' > "$file_path"
     ;;
@@ -294,5 +294,20 @@ describe('backup-supabase-r2.sh', () => {
 
     const log = readFileSync(sandbox.logFile, 'utf8');
     expect(log).toContain(`curl ${failUrl}`);
+  });
+
+  it('cleans up staging files and pings /fail on SIGTERM', () => {
+    const sandbox = createSandbox({ sigtermOnDump: true });
+    const result = runBackup(sandbox);
+
+    expect(result.status).toBe(143);
+
+    const log = readFileSync(sandbox.logFile, 'utf8');
+    expect(log).toContain('curl https://hc-ping.com/test-uuid/start');
+    expect(log).toContain('curl https://hc-ping.com/test-uuid/fail');
+    expect(log).not.toContain('rclone copyto');
+
+    const remaining = readdirSync(sandbox.tmpParent).filter((name) => !name.endsWith('.lock'));
+    expect(remaining).toEqual([]);
   });
 });
