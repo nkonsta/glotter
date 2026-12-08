@@ -20,6 +20,7 @@ and completed planning material does not compete with it.
 ## Operations
 
 - [`operations/manual-supabase-backups.md`](./operations/manual-supabase-backups.md) — manual database backup, verification, and restore procedure.
+- [`operations/automated-supabase-r2-backups.md`](./operations/automated-supabase-r2-backups.md) — automated daily encrypted backups from a VPS to Cloudflare R2.
 
 ## Archive
 

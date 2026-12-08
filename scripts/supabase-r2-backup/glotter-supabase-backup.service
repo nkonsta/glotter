@@ -1,0 +1,22 @@
+[Unit]
+Description=Encrypted Glotter Supabase database backup to Cloudflare R2
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=glotter-backup
+Group=glotter-backup
+SupplementaryGroups=docker
+Environment=HOME=/tmp
+EnvironmentFile=/etc/glotter-backup/backup.env
+ExecStart=/usr/local/bin/glotter-backup-supabase-r2.sh
+UMask=0077
+TimeoutStartSec=30m
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=read-only
+StandardOutput=journal
+StandardError=journal

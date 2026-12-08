@@ -340,7 +340,8 @@ Run Supabase's database linter (or `get_advisors`) periodically to catch new iss
 
 Free Supabase projects do not include downloadable automatic backups. Follow
 the [manual backup and restore guide](./docs/operations/manual-supabase-backups.md)
-to create off-site role, schema, and data dumps with the Supabase CLI.
+for ad-hoc dumps or the [automated Cloudflare R2 backup guide](./docs/operations/automated-supabase-r2-backups.md)
+for daily encrypted VPS backups.
 
 ---
 
