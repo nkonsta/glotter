@@ -11,13 +11,44 @@ the same tested restore procedure.
 
 ## How it works
 
-1. A daily `systemd` timer runs [`scripts/backup-supabase-r2.sh`](../../scripts/backup-supabase-r2.sh) on your VPS.
-2. The script connects to Supabase over the IPv4-safe **Session pooler** (port `5432`) and creates `roles.sql`, `schema.sql`, and `data.sql` using `supabase db dump` (Docker-backed).
-3. It verifies that every dump is non-empty, that every `COPY` section in `data.sql` has a matching terminator, and writes/verifies `SHA256SUMS` plus non-sensitive `metadata.txt`.
-4. It compresses and encrypts the dump directory in one pipeline (`tar -czf - | age -r "$AGE_PUBLIC_KEY"`) so the VPS never needs the decryption key.
-5. It uploads the `.tar.gz.age` archive to Cloudflare R2 via `rclone copyto` and verifies the remote object size matches the local archive.
-6. It removes the local staging directory on exit (whether the run succeeded or failed) and pings your dead-man's-switch monitor (`HEARTBEAT_URL`).
-7. Cloudflare R2 Object Lifecycle Rules expire old archives automatically.
+```text
+Supabase DB (Postgres)
+   │  pulled daily (~03:00 UTC) over Session pooler (port 5432)
+   ▼
+Linux VPS (systemd timer → glotter-backup user)
+   │  1. supabase db dump (Docker) → roles.sql + schema.sql + data.sql
+   │  2. verifies non-empty + COPY terminators + SHA256SUMS
+   │  3. compresses & encrypts with your age PUBLIC key (age1...)
+   │  4. uploads via rclone → verifies remote byte size → deletes local temp files
+   ├──▶ Cloudflare R2 (glotter-backups/supabase/*.tar.gz.age)
+   │       └─ R2 Object Lifecycle Rules auto-delete old backups after retention
+   └──▶ Heartbeat monitor (pings on start/success/fail — alerts if a day is missed)
+```
+
+### Where each piece lives
+
+- **On the VPS:**
+  - `/etc/systemd/system/glotter-supabase-backup.timer` — daily schedule (`03:00 UTC` + up to 15m jitter, `Persistent=true`).
+  - `/etc/systemd/system/glotter-supabase-backup.service` — runs as locked-down `glotter-backup` user in the `docker` group.
+  - `/usr/local/bin/glotter-backup-supabase-r2.sh` — installed copy of [`scripts/backup-supabase-r2.sh`](../../scripts/backup-supabase-r2.sh).
+  - `/etc/glotter-backup/backup.env` (`chmod 640`, `root:glotter-backup`) — holds the Supabase pooler URL, bucket-scoped R2 key, `age` **public** key, and heartbeat URL.
+- **In your password manager (never on the VPS):**
+  - Your **`age` private key** (`AGE-SECRET-KEY-1...`). Because the VPS only has the public key, it can lock new backups nightly, but cannot decrypt past backups.
+- **In Cloudflare R2:**
+  - Private bucket `glotter-backups` storing encrypted archives under `supabase/`, with Object Lifecycle Rules expiring old objects automatically.
+
+Day-to-day VPS commands:
+
+```bash
+# Inspect recent backup logs
+sudo journalctl -u glotter-supabase-backup.service -n 50 --no-pager
+
+# Trigger an on-demand backup immediately
+sudo systemctl start glotter-supabase-backup.service
+
+# Check next scheduled run
+systemctl list-timers glotter-supabase-backup.timer
+```
 
 ## What this does not cover
 
@@ -212,14 +243,25 @@ Confirm all three checks pass:
 
 ---
 
-## 5. Download, decrypt, and restore from R2
+## 5. Disaster recovery: download, decrypt, and restore from R2
 
-Perform recovery on a trusted workstation (where you can temporarily retrieve
-your `age` private key from your password manager), not on the VPS.
+If your Supabase database is lost or corrupted, full recovery takes roughly
+**15–20 minutes**. Perform recovery on a trusted workstation (where you can
+temporarily retrieve your `age` private key from your password manager), not on
+the VPS.
+
+### Recovery overview
+
+1. **Download the latest encrypted archive** from Cloudflare R2 (`glotter-backups/supabase/glotter-supabase-<timestamp>.tar.gz.age`) — either via the Cloudflare Dashboard or `rclone` below.
+2. **Decrypt and verify it locally** using your `age` private key from your password manager and confirm `SHA256SUMS` passes.
+3. **Create a fresh Supabase project** — do **not** apply Glotter's baseline schema SQL (`schema.sql` from the backup supplies all tables, RLS policies, functions, and patches).
+4. **Restore in one atomic transaction** using `psql --single-transaction -v ON_ERROR_STOP=1` (`roles.sql` → `schema.sql` → `data.sql`) so the restore either succeeds completely or rolls back cleanly.
+5. **Re-apply dashboard settings & redeploy Vercel** — recreate Auth redirect URLs (`https://<your-domain>/dashboard`) and Auth policies in Supabase, update `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY` in Vercel, and redeploy.
+6. **Smoke-test & resume nightly backups** — sign in to `/dashboard` to verify projects, translations, and editing (user accounts and password hashes are preserved, though existing sessions expire and users must sign in once again because the new project has a new JWT secret). Then update `GLOTTER_DB_URL` in `/etc/glotter-backup/backup.env` on your VPS to the new project's Session pooler URL and trigger one manual test run.
 
 ### 1. Download an encrypted archive from R2
 
-Set temporary shell credentials for R2 (or use an `rclone` remote):
+You can download a file directly from **Cloudflare Dashboard → R2 → `glotter-backups` → `supabase/`**, or via `rclone` using temporary shell credentials:
 
 ```bash
 export RCLONE_CONFIG_R2_TYPE=s3
@@ -263,8 +305,14 @@ Once `SHA256SUMS` verifies cleanly, follow the single-transaction `psql`
 restore and verification checklist in
 [`manual-supabase-backups.md#restore-into-a-new-project`](./manual-supabase-backups.md#restore-into-a-new-project).
 
-Clean up decrypted SQL files, the temporary `age` key file, and shell
-environment variables once verification is complete.
+After restoring and cutting over Vercel to the new Supabase project:
+
+1. Update `GLOTTER_DB_URL` in `/etc/glotter-backup/backup.env` on your VPS to
+   the new project's **Session pooler** (`5432`) connection string.
+2. Run `sudo systemctl start glotter-supabase-backup.service` on the VPS to
+   confirm nightly backups resume cleanly against the new project.
+3. Clean up the decrypted SQL folder, the temporary `age` private key file, and
+   any temporary shell environment variables from your workstation.
 
 ---
 
