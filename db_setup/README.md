@@ -59,6 +59,7 @@ Apply only patches not already recorded for the target database, in this order:
 8. [`patches/tms_least_privilege_data_api.sql`](./patches/tms_least_privilege_data_api.sql) — replace broad table privileges with the operations Glotter uses and make future exposure opt-in.
 9. [`patches/tms_owner_membership_visibility.sql`](./patches/tms_owner_membership_visibility.sql) — let project owners read membership rows they are authorized to manage.
 10. [`patches/tms_project_api_keys.sql`](./patches/tms_project_api_keys.sql) — add service-role-only project API keys used by the read-only export API.
+11. [`patches/tms_optimize_translation_read_rls.sql`](./patches/tms_optimize_translation_read_rls.sql) — evaluate read-path RLS permissions once per query for `translations`, `translation_keys`, and `project_languages` to prevent statement timeouts on multi-language reads.
 
 Each patch is intended to be applied once. Review its header and run it in the
 Supabase SQL Editor. For a production database, create and verify a manual

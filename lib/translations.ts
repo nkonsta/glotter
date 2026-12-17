@@ -1,5 +1,6 @@
 import { supabase, TranslationRow, Project, ProjectLanguage } from './supabase';
 import { fetchTranslationsGrid } from './translationGrid';
+import type { ExportFormat } from './importExport';
 
 export type ProjectRole = 'owner' | 'member';
 
@@ -7,6 +8,75 @@ export interface ProjectMembership {
   role: ProjectRole;
   viewLanguages: string[] | null;
   editLanguages: string[] | null;
+}
+
+export class ExportRequestError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ExportRequestError';
+    this.status = status;
+  }
+}
+
+export interface ExportProjectTranslationsArgs {
+  projectId: string;
+  languages: string[];
+  format: ExportFormat;
+  fallback?: string | null;
+  type: 'json' | 'zip';
+}
+
+/**
+ * Download an exported catalog (JSON or ZIP) from the server-side export route.
+ * Uses the signed-in user's session token so permissions are checked once on
+ * the server without hitting browser-side per-row RLS timeouts.
+ */
+export async function exportProjectTranslations(
+  args: ExportProjectTranslationsArgs
+): Promise<Blob> {
+  const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+  if (sessionError) throw sessionError;
+  const accessToken = sessionData?.session?.access_token;
+  if (!accessToken) {
+    throw new Error('Not authenticated. Please sign in again.');
+  }
+
+  const params = new URLSearchParams();
+  if (args.languages.length > 0) {
+    params.set('languages', args.languages.join(','));
+  }
+  params.set('format', args.format);
+  params.set('type', args.type);
+  if (args.fallback) {
+    params.set('fallback', args.fallback);
+  }
+
+  const response = await fetch(
+    `/api/v1/projects/${encodeURIComponent(args.projectId)}/export?${params.toString()}`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+      cache: 'no-store',
+    }
+  );
+
+  if (!response.ok) {
+    let payload: unknown = null;
+    try {
+      payload = await response.json();
+    } catch {}
+
+    const message = payload && typeof payload === 'object' && payload !== null && 'error' in payload
+      ? String((payload as { error?: unknown }).error ?? 'Failed to create export.')
+      : 'Failed to create export.';
+    throw new ExportRequestError(message, response.status);
+  }
+
+  return response.blob();
 }
 
 /**

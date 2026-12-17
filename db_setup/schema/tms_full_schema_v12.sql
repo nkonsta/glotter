@@ -207,6 +207,44 @@ SET search_path = '' AS $$
     );
 $$;
 
+CREATE OR REPLACE FUNCTION user_accessible_project_ids()
+RETURNS SETOF UUID LANGUAGE sql SECURITY DEFINER STABLE
+SET search_path = '' AS $$
+  SELECT p.id
+  FROM public.projects p
+  WHERE EXISTS (
+    SELECT 1
+    FROM public.platform_admins pa
+    WHERE pa.user_id = (SELECT auth.uid())
+  )
+  UNION
+  SELECT pm.project_id
+  FROM public.project_members pm
+  WHERE pm.user_id = (SELECT auth.uid());
+$$;
+
+CREATE OR REPLACE FUNCTION user_viewable_project_language_ids()
+RETURNS SETOF UUID LANGUAGE sql SECURITY DEFINER STABLE
+SET search_path = '' AS $$
+  SELECT pl.id
+  FROM public.project_languages pl
+  WHERE EXISTS (
+    SELECT 1
+    FROM public.platform_admins pa
+    WHERE pa.user_id = (SELECT auth.uid())
+  )
+  OR EXISTS (
+    SELECT 1
+    FROM public.project_members pm
+    WHERE pm.project_id = pl.project_id
+      AND pm.user_id = (SELECT auth.uid())
+      AND (
+        pm.role = 'owner'
+        OR (pm.view_languages IS NOT NULL AND pl.language_code = ANY(pm.view_languages))
+      )
+  );
+$$;
+
 -- Serialize platform-admin deletions so concurrent requests cannot both remove
 -- what each observed as one of multiple remaining admins.
 CREATE OR REPLACE FUNCTION serialize_platform_admin_deletes()
@@ -303,11 +341,15 @@ REVOKE EXECUTE ON FUNCTION public.is_project_member(UUID) FROM PUBLIC, anon;
 REVOKE EXECUTE ON FUNCTION public.is_project_owner(UUID) FROM PUBLIC, anon;
 REVOKE EXECUTE ON FUNCTION public.can_view_language(UUID, TEXT) FROM PUBLIC, anon;
 REVOKE EXECUTE ON FUNCTION public.can_edit_language(UUID, TEXT) FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.user_accessible_project_ids() FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.user_viewable_project_language_ids() FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.is_platform_admin() TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.is_project_member(UUID) TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.is_project_owner(UUID) TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.can_view_language(UUID, TEXT) TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.can_edit_language(UUID, TEXT) TO authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.user_accessible_project_ids() TO authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.user_viewable_project_language_ids() TO authenticated, service_role;
 
 CREATE OR REPLACE FUNCTION log_translation_change()
 RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER
@@ -362,26 +404,42 @@ CREATE POLICY owners_insert_projects ON projects
 
 -- Project Languages
 CREATE POLICY view_project_languages ON project_languages
-  FOR SELECT TO authenticated USING (is_project_member(project_id));
-CREATE POLICY owners_manage_languages ON project_languages
-  FOR ALL TO authenticated USING (is_project_owner(project_id));
+  FOR SELECT TO authenticated USING (
+    project_id IN (SELECT * FROM public.user_accessible_project_ids())
+  );
+CREATE POLICY owners_insert_languages ON project_languages
+  FOR INSERT TO authenticated WITH CHECK (is_project_owner(project_id));
+CREATE POLICY owners_update_languages ON project_languages
+  FOR UPDATE TO authenticated
+  USING (is_project_owner(project_id))
+  WITH CHECK (is_project_owner(project_id));
+CREATE POLICY owners_delete_languages ON project_languages
+  FOR DELETE TO authenticated USING (is_project_owner(project_id));
 
 -- Translation Keys
 CREATE POLICY view_translation_keys ON translation_keys
-  FOR SELECT TO authenticated USING (is_project_member(project_id));
-CREATE POLICY owners_manage_keys ON translation_keys
-  FOR ALL TO authenticated USING (is_project_owner(project_id));
+  FOR SELECT TO authenticated USING (
+    project_id IN (SELECT * FROM public.user_accessible_project_ids())
+  );
+CREATE POLICY owners_insert_keys ON translation_keys
+  FOR INSERT TO authenticated WITH CHECK (is_project_owner(project_id));
+CREATE POLICY owners_update_keys ON translation_keys
+  FOR UPDATE TO authenticated
+  USING (is_project_owner(project_id))
+  WITH CHECK (is_project_owner(project_id));
+CREATE POLICY owners_delete_keys ON translation_keys
+  FOR DELETE TO authenticated USING (is_project_owner(project_id));
 
 -- Translations (language-aware)
 CREATE POLICY view_translations ON translations
   FOR SELECT TO authenticated USING (
-    EXISTS (
+    project_language_id IN (SELECT * FROM public.user_viewable_project_language_ids())
+    AND EXISTS (
       SELECT 1 FROM translation_keys tk
       JOIN project_languages pl
         ON pl.id = translations.project_language_id
        AND pl.project_id = tk.project_id
       WHERE tk.id = translations.key_id
-        AND can_view_language(tk.project_id, pl.language_code)
     )
   );
 

@@ -19,6 +19,42 @@ interface TranslationKeyRecord {
   translations?: TranslationRecord[];
 }
 
+export const MAX_TRANSLATION_GRID_PAGE_SIZE = 1000;
+export const MIN_TRANSLATION_GRID_PAGE_SIZE = 25;
+export const DEFAULT_TARGET_TRANSLATIONS_PER_PAGE = 2000;
+
+export interface FetchTranslationsGridOptions {
+  /**
+   * Approximate upper bound on embedded `translations` rows fetched per page.
+   * Defaults to 2000 so browser-side RLS queries stay within Supabase's
+   * statement timeout even when many languages are selected.
+   */
+  targetTranslationsPerPage?: number;
+}
+
+/**
+ * Choose how many `translation_keys` rows to request per page so each
+ * PostgREST response embeds a bounded number of `translations` rows.
+ */
+export function getTranslationGridPageSize(
+  languageCount: number,
+  targetTranslationsPerPage: number = DEFAULT_TARGET_TRANSLATIONS_PER_PAGE
+): number {
+  const target =
+    Number.isFinite(targetTranslationsPerPage) && targetTranslationsPerPage > 0
+      ? targetTranslationsPerPage
+      : DEFAULT_TARGET_TRANSLATIONS_PER_PAGE;
+
+  if (!Number.isFinite(languageCount) || languageCount <= 1) {
+    return MAX_TRANSLATION_GRID_PAGE_SIZE;
+  }
+
+  return Math.max(
+    MIN_TRANSLATION_GRID_PAGE_SIZE,
+    Math.min(MAX_TRANSLATION_GRID_PAGE_SIZE, Math.floor(target / languageCount))
+  );
+}
+
 /**
  * Fetch translations for a project in grid format with the given client.
  * Shared by the browser data layer and server-side export routes.
@@ -28,7 +64,8 @@ export async function fetchTranslationsGrid(
   client: SupabaseClient,
   projectId: string,
   languageCodes?: string[],
-  onProgress?: (loaded: number) => void
+  onProgress?: (loaded: number) => void,
+  options?: FetchTranslationsGridOptions
 ): Promise<TranslationRow[]> {
   // First, get languages for this project (optionally filtered)
   let langsQuery = client
@@ -50,8 +87,12 @@ export async function fetchTranslationsGrid(
 
   const languageIds = languages.map(lang => lang.id);
 
-  // Paginate translation keys to bypass Supabase/PostgREST's default 1000-row cap
-  const PAGE_SIZE = 1000;
+  // Scale key page size down as language count grows to stay below PostgREST's
+  // 1000-row cap and avoid Supabase statement timeouts on wide multi-language queries.
+  const pageSize = getTranslationGridPageSize(
+    languageIds.length,
+    options?.targetTranslationsPerPage
+  );
   const keys: TranslationKeyRecord[] = [];
   let from = 0;
 
@@ -61,7 +102,7 @@ export async function fetchTranslationsGrid(
       .select('id, key, translations(id, project_language_id, value)')
       .eq('project_id', projectId)
       .order('key')
-      .range(from, from + PAGE_SIZE - 1);
+      .range(from, from + pageSize - 1);
 
     if (languageIds.length > 0) {
       keysQuery = keysQuery.in('translations.project_language_id', languageIds);
@@ -72,8 +113,8 @@ export async function fetchTranslationsGrid(
     const page = (keysData ?? []) as TranslationKeyRecord[];
     keys.push(...page);
     onProgress?.(keys.length);
-    if (page.length < PAGE_SIZE) break;
-    from += PAGE_SIZE;
+    if (page.length < pageSize) break;
+    from += pageSize;
   }
 
   if (keys.length === 0) return [];
