@@ -255,6 +255,12 @@ function Dashboard({ user }: { user: User }) {
     } catch {}
   };
 
+  // The export route rejects languages outside the caller's view grant (403), so only offer those.
+  const exportableLanguages = useMemo(
+    () => sortedLanguages.filter((lang) => allowedViewSet.has(lang.code)),
+    [sortedLanguages, allowedViewSet]
+  );
+
   const gridLanguages = useMemo(
     () =>
       sortedLanguages.filter(
@@ -828,8 +834,8 @@ function Dashboard({ user }: { user: User }) {
                     onClick={() => {
                       // Open Export Languages dialog directly
                       setExportError(null);
-                      setExportSelected(new Set(languages.map(l => l.code))); // preselect all
-                      const defaultFallback = languages.find(l => l.code.toLowerCase() === 'en')?.code || languages[0]?.code || '';
+                      setExportSelected(new Set(exportableLanguages.map(l => l.code))); // preselect all viewable
+                      const defaultFallback = exportableLanguages.find(l => l.code.toLowerCase() === 'en')?.code || exportableLanguages[0]?.code || FALLBACK_NONE;
                       void chooseExportFallback(defaultFallback);
                       setIsExportOpen(true);
                     }}
@@ -1765,7 +1771,7 @@ function Dashboard({ user }: { user: User }) {
                     <span className="font-medium">No fallback</span>
                     <span className="text-xs text-muted ml-2">(skip missing)</span>
                   </DropdownMenuItem>
-                  {sortedLanguages.map(l => (
+                  {exportableLanguages.map(l => (
                     <DropdownMenuItem key={l.code} onClick={() => {
                       void chooseExportFallback(l.code);
                     }}>
@@ -1785,7 +1791,7 @@ function Dashboard({ user }: { user: User }) {
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={() => setExportSelected(new Set(languages.map(l => l.code)))}
+                  onClick={() => setExportSelected(new Set(exportableLanguages.map(l => l.code)))}
                 >
                   Select all
                 </Button>
@@ -1799,7 +1805,7 @@ function Dashboard({ user }: { user: User }) {
               </div>
             </div>
             <div className="grid grid-cols-2 gap-2 max-h-80 overflow-auto border border-border rounded-md p-2">
-              {sortedLanguages.map(l => {
+              {exportableLanguages.map(l => {
                 const checked = exportSelected.has(l.code);
                 return (
                   <label key={l.code} className="inline-flex items-center gap-2 text-sm cursor-pointer">
