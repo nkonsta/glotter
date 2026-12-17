@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Image from 'next/image';
 import packageJson from '@/package.json';
-import { getProjects, getProjectLanguages, getTranslationsGrid, createTranslationKey, createProject, addLanguage, deleteLanguage, deleteProject, updateLanguageName, bulkUpsertTranslations, deleteMissingTranslations, getProjectMembership, type ProjectMembership } from '@/lib/translations';
+import { getProjects, getProjectLanguages, getTranslationsGrid, exportProjectTranslations, ExportRequestError, createTranslationKey, createProject, addLanguage, deleteLanguage, deleteProject, updateLanguageName, bulkUpsertTranslations, deleteMissingTranslations, getProjectMembership, type ProjectMembership } from '@/lib/translations';
 import { TranslationRow } from '@/lib/supabase';
 import ManageProjectMembersDialog from '@/components/admin/ManageProjectMembersDialog';
 import ProjectApiKeysDialog from '@/components/admin/ProjectApiKeysDialog';
@@ -22,7 +22,7 @@ import {
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/Dialog';
 import { ThemeToggle } from '@/components/ThemeToggle';
 import { DropdownMenuCheckboxItem } from '@/components/ui/DropdownMenu';
-import { ImportMode, ExportFormat, NestedKeyCollisionError, toKeyToValueMap, serializeLanguageJson, createLanguagesZip, decodeUnicodeEscapes } from '@/lib/importExport';
+import { ImportMode, ExportFormat, toKeyToValueMap, decodeUnicodeEscapes } from '@/lib/importExport';
 import { cn } from '@/lib/cn';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
@@ -255,6 +255,12 @@ function Dashboard({ user }: { user: User }) {
     } catch {}
   };
 
+  // The export route rejects languages outside the caller's view grant (403), so only offer those.
+  const exportableLanguages = useMemo(
+    () => sortedLanguages.filter((lang) => allowedViewSet.has(lang.code)),
+    [sortedLanguages, allowedViewSet]
+  );
+
   const gridLanguages = useMemo(
     () =>
       sortedLanguages.filter(
@@ -454,18 +460,6 @@ function Dashboard({ user }: { user: User }) {
     }
   }, [signOutUser, toast]);
 
-  async function getExportRows(selectedCodes: string[], fallbackLang: string): Promise<TranslationRow[]> {
-    if (!selectedProject) return translations;
-    const resolvedFallback = fallbackLang === FALLBACK_NONE ? null : fallbackLang;
-    const exportCodes = resolvedFallback
-      ? Array.from(new Set([...selectedCodes, resolvedFallback]))
-      : selectedCodes;
-    const hasAll = translations.length > 0
-      && exportCodes.every(code => Object.prototype.hasOwnProperty.call(translations[0].translations, code));
-    if (hasAll) return translations;
-    return getTranslationsGrid(selectedProject, exportCodes);
-  }
-
   function downloadExport(blob: Blob, filename: string) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -478,16 +472,28 @@ function Dashboard({ user }: { user: User }) {
   }
 
   async function exportLanguage(langCode: string, fallbackLang: string, format: ExportFormat) {
-    const rows = await getExportRows([langCode], fallbackLang);
+    if (!selectedProject) return;
     const resolvedFallback = fallbackLang === FALLBACK_NONE ? null : fallbackLang;
-    const json = serializeLanguageJson(rows, langCode, format, resolvedFallback);
-    downloadExport(new Blob([json], { type: 'application/json' }), `${langCode}-${Date.now()}.json`);
+    const blob = await exportProjectTranslations({
+      projectId: selectedProject,
+      languages: [langCode],
+      format,
+      fallback: resolvedFallback,
+      type: 'json',
+    });
+    downloadExport(blob, `${langCode}-${Date.now()}.json`);
   }
 
   async function exportAllLanguagesZip(selectedCodes: string[], fallbackLang: string, format: ExportFormat) {
-    const rows = await getExportRows(selectedCodes, fallbackLang);
+    if (!selectedProject) return;
     const resolvedFallback = fallbackLang === FALLBACK_NONE ? null : fallbackLang;
-    const blob = await createLanguagesZip(rows, selectedCodes, format, resolvedFallback);
+    const blob = await exportProjectTranslations({
+      projectId: selectedProject,
+      languages: selectedCodes,
+      format,
+      fallback: resolvedFallback,
+      type: 'zip',
+    });
     downloadExport(blob, `translations-${Date.now()}.zip`);
   }
 
@@ -828,8 +834,8 @@ function Dashboard({ user }: { user: User }) {
                     onClick={() => {
                       // Open Export Languages dialog directly
                       setExportError(null);
-                      setExportSelected(new Set(languages.map(l => l.code))); // preselect all
-                      const defaultFallback = languages.find(l => l.code.toLowerCase() === 'en')?.code || languages[0]?.code || '';
+                      setExportSelected(new Set(exportableLanguages.map(l => l.code))); // preselect all viewable
+                      const defaultFallback = exportableLanguages.find(l => l.code.toLowerCase() === 'en')?.code || exportableLanguages[0]?.code || FALLBACK_NONE;
                       void chooseExportFallback(defaultFallback);
                       setIsExportOpen(true);
                     }}
@@ -1765,7 +1771,7 @@ function Dashboard({ user }: { user: User }) {
                     <span className="font-medium">No fallback</span>
                     <span className="text-xs text-muted ml-2">(skip missing)</span>
                   </DropdownMenuItem>
-                  {sortedLanguages.map(l => (
+                  {exportableLanguages.map(l => (
                     <DropdownMenuItem key={l.code} onClick={() => {
                       void chooseExportFallback(l.code);
                     }}>
@@ -1785,7 +1791,7 @@ function Dashboard({ user }: { user: User }) {
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={() => setExportSelected(new Set(languages.map(l => l.code)))}
+                  onClick={() => setExportSelected(new Set(exportableLanguages.map(l => l.code)))}
                 >
                   Select all
                 </Button>
@@ -1799,7 +1805,7 @@ function Dashboard({ user }: { user: User }) {
               </div>
             </div>
             <div className="grid grid-cols-2 gap-2 max-h-80 overflow-auto border border-border rounded-md p-2">
-              {sortedLanguages.map(l => {
+              {exportableLanguages.map(l => {
                 const checked = exportSelected.has(l.code);
                 return (
                   <label key={l.code} className="inline-flex items-center gap-2 text-sm cursor-pointer">
@@ -1836,8 +1842,8 @@ function Dashboard({ user }: { user: User }) {
                     }
                     setIsExportOpen(false);
                   } catch (e) {
-                    // Expected format conflicts belong in the dialog, not Next's error overlay.
-                    if (!(e instanceof NestedKeyCollisionError)) console.error(e);
+                    // Expected format conflicts (422) belong in the dialog, not Next's error overlay.
+                    if (!(e instanceof ExportRequestError && e.status === 422)) console.error(e);
                     const message = e instanceof Error ? e.message : 'Failed to create export.';
                     setExportError(message);
                     toast({ title: 'Export failed', description: message, variant: 'error' });

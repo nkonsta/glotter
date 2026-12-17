@@ -101,7 +101,10 @@ export async function GET(req: Request, { params }: { params: Promise<{ projectI
   let files: Array<[string, string]>;
   try {
     const fetchCodes = Array.from(new Set([...exportLanguages, ...(fallbackLanguage ? [fallbackLanguage] : [])]));
-    const rows = await fetchTranslationsGrid(supabase, projectId, fetchCodes);
+    // Service-role reads bypass per-row RLS, so larger pages reduce round-trips while still capping payload size.
+    const rows = await fetchTranslationsGrid(supabase, projectId, fetchCodes, undefined, {
+      targetTranslationsPerPage: 10000,
+    });
     files = exportLanguages.map((code) => [code, serializeLanguageJson(rows, code, format, fallbackLanguage)]);
   } catch (error) {
     if (error instanceof NestedKeyCollisionError) {
