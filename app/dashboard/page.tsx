@@ -4,7 +4,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Image from 'next/image';
 import packageJson from '@/package.json';
 import { getProjects, getProjectLanguages, getTranslationsGrid, exportProjectTranslations, ExportRequestError, createTranslationKey, createProject, addLanguage, deleteLanguage, deleteProject, updateLanguageName, bulkUpsertTranslations, deleteMissingTranslations, getProjectMembership, type ProjectMembership } from '@/lib/translations';
-import { TranslationRow } from '@/lib/supabase';
+import type { ProjectLanguage, TranslationRow } from '@/lib/supabase';
+import { addColumns, addKey, EMPTY_GRID, filterRows, removeColumn, setCell, type GridData, type GridFilterMode } from '@/lib/gridData';
+import type { GridLanguage } from '@/lib/translationGrid';
 import ManageProjectMembersDialog from '@/components/admin/ManageProjectMembersDialog';
 import ProjectApiKeysDialog from '@/components/admin/ProjectApiKeysDialog';
 import UserManagementDialog from '@/components/admin/UserManagementDialog';
@@ -64,10 +66,11 @@ async function fetchProjectData(projectId: string): Promise<{ languages: Languag
     getProjectLanguages(projectId),
     getProjectMembership(projectId)
   ]);
-  return {
-    languages: langs.map(l => ({ id: l.id, code: l.language_code, name: l.language_name })),
-    membership,
-  };
+  return { languages: langs.map(toLanguage), membership };
+}
+
+function toLanguage(row: ProjectLanguage): Language {
+  return { id: row.id, code: row.language_code, name: row.language_name };
 }
 
 function hasLanguageColumn(rows: TranslationRow[], langCode: string): boolean {
@@ -116,12 +119,15 @@ function Dashboard({ user }: { user: User }) {
   const [projects, setProjects] = useState<Project[]>([]);
   const [selectedProject, setSelectedProject] = useState<string>('');
   const [languages, setLanguages] = useState<Language[]>([]);
-  const [translations, setTranslations] = useState<TranslationRow[]>([]);
+  const [grid, setGrid] = useState<GridData>(EMPTY_GRID);
+  const translations = grid.rows;
   const [loading, setLoading] = useState(true);
   const [loadingCount, setLoadingCount] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
-  const [filterMode, setFilterMode] = useState<'all' | 'missing' | 'complete'>('all');
+  const [filterMode, setFilterMode] = useState<GridFilterMode>('all');
+  // Rows edited under the current search and filter; they stay listed until either changes.
+  const [editedKeyIds, setEditedKeyIds] = useState<ReadonlySet<string>>(new Set());
   // Columns visibility handled via DropdownMenu
   const [isAddKeyOpen, setIsAddKeyOpen] = useState(false);
   const [newKeyName, setNewKeyName] = useState('');
@@ -130,7 +136,7 @@ function Dashboard({ user }: { user: User }) {
   // The user's explicit column choice for a project; until they make one, the saved choice or a default is used.
   const [visibleLanguageChoice, setVisibleLanguageChoice] = useState<{ projectId: string; codes: Set<string> } | null>(null);
   const [panelOpen, setPanelOpen] = useState(false);
-  const [panelKeyIndex, setPanelKeyIndex] = useState<number | null>(null);
+  const [panelKeyId, setPanelKeyId] = useState<string | null>(null);
   const [columnsSearch, setColumnsSearch] = useState('');
   // Project & language dialogs
   const [isCreateProjectOpen, setIsCreateProjectOpen] = useState(false);
@@ -246,6 +252,7 @@ function Dashboard({ user }: { user: User }) {
   const chooseVisibleLanguages = (next: Set<string>) => {
     if (!selectedProject) return;
     setVisibleLanguageChoice({ projectId: selectedProject, codes: next });
+    setEditedKeyIds(new Set());
     try {
       if (typeof window !== 'undefined') {
         window.localStorage.setItem(
@@ -262,13 +269,26 @@ function Dashboard({ user }: { user: User }) {
     [sortedLanguages, allowedViewSet]
   );
 
+  const loadedLanguageIds = useMemo(() => new Set(grid.languages.map((lang) => lang.id)), [grid.languages]);
+
+  // Columns shown in the grid. A newly chosen one appears once its translations have loaded.
   const gridLanguages = useMemo(
-    () =>
-      sortedLanguages.filter(
-        (lang) => allowedViewSet.has(lang.code) && visibleLanguages.has(lang.code)
-      ),
-    [sortedLanguages, allowedViewSet, visibleLanguages]
+    () => sortedLanguages.filter((lang) => visibleLanguages.has(lang.code) && loadedLanguageIds.has(lang.id)),
+    [sortedLanguages, visibleLanguages, loadedLanguageIds]
   );
+
+  // Visible columns still to fetch. Going through a string keeps the array stable while its
+  // contents are unchanged, so unrelated language or permission updates do not restart a load.
+  const pendingLanguagesKey = JSON.stringify(
+    hasProjectData
+      ? sortedLanguages
+          .filter((lang) => visibleLanguages.has(lang.code) && !loadedLanguageIds.has(lang.id))
+          .map((lang) => ({ id: lang.id, language_code: lang.code }))
+      : []
+  );
+  const pendingLanguages = useMemo(() => JSON.parse(pendingLanguagesKey) as GridLanguage[], [pendingLanguagesKey]);
+
+  const panelRow = panelKeyId ? translations.find((row) => row.key_id === panelKeyId) : undefined;
 
   const selectedProjectInfo = useMemo(() => {
     return projects.find(project => project.id === selectedProject) ?? null;
@@ -283,35 +303,10 @@ function Dashboard({ user }: { user: User }) {
   const canManageKeys = isPlatformAdmin || isOwner;
   const canAddKey = isPlatformAdmin || isOwner;
   const hasProjectActions = canManageMembers || canManageLanguages || canDeleteProject;
-  const filteredTranslations = useMemo(() => {
-    let filtered = translations;
-
-    // Apply search filter
-    if (searchQuery.trim()) {
-      const query = searchQuery.toLowerCase();
-      filtered = filtered.filter(row =>
-        row.key.toLowerCase().includes(query) ||
-        Object.values(row.translations).some(t =>
-          t.value?.toLowerCase().includes(query)
-        )
-      );
-    }
-
-    // Apply missing/complete filter
-    const allowedCodes = Array.from(allowedViewSet);
-    const activeCodes = visibleLanguages.size > 0 ? Array.from(visibleLanguages) : allowedCodes;
-    if (filterMode === 'missing') {
-      filtered = filtered.filter(row =>
-        activeCodes.some(code => !(row.translations[code]?.value))
-      );
-    } else if (filterMode === 'complete') {
-      filtered = filtered.filter(row =>
-        activeCodes.every(code => !!(row.translations[code]?.value))
-      );
-    }
-
-    return filtered;
-  }, [translations, searchQuery, filterMode, visibleLanguages, allowedViewSet]);
+  const filteredTranslations = useMemo(
+    () => filterRows(translations, gridLanguages.map((lang) => lang.code), searchQuery, filterMode, editedKeyIds),
+    [translations, gridLanguages, searchQuery, filterMode, editedKeyIds]
+  );
 
   useEffect(() => {
     if (authLoading) return;
@@ -341,15 +336,17 @@ function Dashboard({ user }: { user: User }) {
     };
   }, [authLoading]);
 
-  // Reloads the selected project's languages and membership after an edit.
+  // Reloads the whole project after a bulk change.
   const loadProjectData = useCallback(async (projectId: string) => {
+    if (selectedProjectRef.current !== projectId) return;
     try {
       setLoading(true);
       const data = await fetchProjectData(projectId);
       if (selectedProjectRef.current !== projectId) return;
       setLanguages(data.languages);
-      setTranslations([]);
+      setGrid({ languages: [], rows: [] });
       setLoadedMembership({ projectId, membership: data.membership });
+      setLoading(false);
     } catch (err) {
       if (selectedProjectRef.current !== projectId) return;
       setError('Failed to load project data');
@@ -392,8 +389,9 @@ function Dashboard({ user }: { user: User }) {
         const data = await fetchProjectData(selectedProject);
         if (!isMounted) return;
         setLanguages(data.languages);
-        setTranslations([]);
+        setGrid({ languages: [], rows: [] });
         setLoadedMembership({ projectId: selectedProject, membership: data.membership });
+        setLoading(false);
       } catch (err) {
         if (!isMounted) return;
         setError('Failed to load project data');
@@ -409,50 +407,58 @@ function Dashboard({ user }: { user: User }) {
     };
   }, [authLoading, selectedProject]);
 
+  // Fetches only the visible columns the grid does not have yet. `grid.languages` is also
+  // replaced by a project reload, which restarts a load that began before the change.
+  const loadedLanguages = grid.languages;
   useEffect(() => {
-    if (!selectedProject || !hasProjectData) return;
-    if (languages.length === 0) return;
-    if (visibleLanguages.size === 0) return;
-    let isMounted = true;
+    if (!selectedProject || pendingLanguages.length === 0) return;
     const controller = new AbortController();
+    const { signal } = controller;
+    const isFirstLoad = loadedLanguages.length === 0;
 
-    const loadTranslations = async () => {
+    const loadColumns = async () => {
       try {
-        setLoading(true);
-        setLoadingCount(0);
-        const gridLangs = languages
-          .filter(lang => visibleLanguages.has(lang.code))
-          .map(lang => ({ id: lang.id, language_code: lang.code }));
-        const trans = await getTranslationsGrid(selectedProject, gridLangs, {
-          signal: controller.signal,
+        // Progress is only shown before the first load; afterwards the grid stays in use.
+        if (isFirstLoad) setLoadingCount(0);
+        const rows = await getTranslationsGrid(selectedProject, pendingLanguages, {
+          signal,
           onProgress: (loaded) => {
-            if (isMounted) setLoadingCount(loaded);
+            if (isFirstLoad && !signal.aborted) setLoadingCount(loaded);
           },
         });
-        if (!isMounted) return;
-        setTranslations(trans);
+        if (signal.aborted) return;
+        // Skip rows fetched before a reload that replaced the grid.
+        setGrid(current => (current.languages === loadedLanguages ? addColumns(current, pendingLanguages, rows) : current));
         setLoadingCount(null);
-        setLoading(false);
       } catch (err) {
-        if (!isMounted) return;
-        setError('Failed to load translations');
-        setLoadingCount(null);
-        setLoading(false);
+        if (signal.aborted) return;
         console.error(err);
+        setLoadingCount(null);
+        if (isFirstLoad) {
+          setError('Failed to load translations');
+          return;
+        }
+        // Keep the working grid and deselect the columns that failed, so they can be chosen again.
+        const failedCodes = new Set(pendingLanguages.map(lang => lang.language_code));
+        setVisibleLanguageChoice(current => {
+          const codes = current?.projectId === selectedProject
+            ? Array.from(current.codes)
+            : loadedLanguages.map(lang => lang.language_code);
+          return { projectId: selectedProject, codes: new Set(codes.filter(code => !failedCodes.has(code))) };
+        });
+        toast({ title: 'Could not load columns', description: 'Select them again to retry.', variant: 'error' });
       }
     };
 
-    void loadTranslations();
+    void loadColumns();
     return () => {
-      isMounted = false;
       controller.abort();
       setLoadingCount(null);
     };
-  }, [selectedProject, hasProjectData, languages, visibleLanguages]);
+  }, [selectedProject, pendingLanguages, loadedLanguages, toast]);
 
-  // Once its data has arrived, a project with no languages or no visible columns has no translations to wait for.
-  const hasNothingToLoad = hasProjectData && (languages.length === 0 || visibleLanguages.size === 0);
-  const showLoading = loading && !hasNothingToLoad;
+  const columnsLoading = pendingLanguages.length > 0 && loadedLanguages.length > 0;
+  const showLoading = loading || (pendingLanguages.length > 0 && loadedLanguages.length === 0);
 
   const handleSignOut = useCallback(async () => {
     try {
@@ -514,8 +520,8 @@ function Dashboard({ user }: { user: User }) {
     }
   }
 
-  function openAllLanguagesPanel(rowIndex: number) {
-    setPanelKeyIndex(rowIndex);
+  function openAllLanguagesPanel(keyId: string) {
+    setPanelKeyId(keyId);
     setPanelOpen(true);
   }
 
@@ -551,6 +557,8 @@ function Dashboard({ user }: { user: User }) {
     selectedProjectRef.current = projectId;
     setSelectedProject(projectId);
     setLoading(projectId !== '');
+    setEditedKeyIds(new Set());
+    setPanelOpen(false);
     setIsManageLangsOpen(false);
     setIsDeleteProjectOpen(false);
     setIsAddKeyOpen(false);
@@ -566,9 +574,20 @@ function Dashboard({ user }: { user: User }) {
     resetImportFileState();
   }
 
+  // Applies a language change locally, unless the user has moved to another project meanwhile.
+  function updateLanguages(projectId: string, update: (current: Language[]) => Language[]) {
+    if (selectedProjectRef.current === projectId) setLanguages(update);
+  }
+
+  function handleTranslationSaved(keyId: string, langCode: string, saved: { translation_id: string; value: string }) {
+    setGrid(current => setCell(current, keyId, langCode, saved));
+    setEditedKeyIds(current => new Set(current).add(keyId));
+  }
+
   function handleDeletedKeys(keyIds: string[]) {
     if (!keyIds || keyIds.length === 0) return;
-    setTranslations(prev => prev.filter(r => !keyIds.includes(r.key_id)));
+    const deleted = new Set(keyIds);
+    setGrid(prev => ({ ...prev, rows: prev.rows.filter(r => !deleted.has(r.key_id)) }));
     const msg = `${keyIds.length} key${keyIds.length > 1 ? 's' : ''} deleted`;
     setLiveMessage(msg);
     toast({ title: 'Deleted', description: msg, variant: 'success' });
@@ -822,8 +841,7 @@ function Dashboard({ user }: { user: User }) {
                       setAiSourceLang(selectedSource);
                       // default targets: visible languages except source with any missing values
                       const defaults = new Set<string>();
-                      const visible = Array.from(visibleLanguages);
-                      visible.forEach(code => {
+                      gridLanguages.forEach(({ code }) => {
                         if (code === selectedSource || !editableLanguageSet.has(code)) return;
                         const hasMissing = translations.some(row => !row.translations[code]?.value);
                         if (hasMissing) defaults.add(code);
@@ -880,14 +898,15 @@ function Dashboard({ user }: { user: User }) {
                                 if (!newKeyName.trim() || !selectedProject) return;
                                 try {
                                   setCreatingKey(true);
-                                  await createTranslationKey(selectedProject, newKeyName.trim());
+                                  const created = await createTranslationKey(selectedProject, newKeyName.trim());
+                                  if (selectedProjectRef.current === selectedProject) {
+                                    setGrid(current => addKey(current, created));
+                                  }
                                   const successMsg = `Created key ${newKeyName}`;
                                   setLiveMessage(successMsg);
                                   toast({ title: 'Key created', description: successMsg, variant: 'success' });
                                   setNewKeyName('');
                                   setIsAddKeyOpen(false);
-                                  // Reload data to include new key
-                                  await loadProjectData(selectedProject);
                                 } catch (e) {
                                   console.error(e);
                                   const msg = 'Failed to create key';
@@ -923,7 +942,10 @@ function Dashboard({ user }: { user: User }) {
                     aria-label="Search translations"
                     placeholder="Search translation keys or values..."
                     value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
+                    onChange={(e) => {
+                      setSearchQuery(e.target.value);
+                      setEditedKeyIds(new Set());
+                    }}
                     className="w-full px-4 py-2 pl-10 border border-border rounded-lg bg-surface focus:outline-none focus:ring-2 focus:ring-primary focus:border-primary transition-all text-sm"
                   />
                   <svg className="absolute left-3 top-2.5 h-4 w-4 text-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -935,7 +957,10 @@ function Dashboard({ user }: { user: User }) {
                   <SegmentedControl
                     ariaLabel="Filter translations"
                     value={filterMode}
-                    onValueChange={(v) => setFilterMode(v as 'all' | 'missing' | 'complete')}
+                    onValueChange={(v) => {
+                      setFilterMode(v as GridFilterMode);
+                      setEditedKeyIds(new Set());
+                    }}
                     options={[
                       { value: 'all', label: 'All' },
                       { value: 'missing', label: 'Missing' },
@@ -948,9 +973,9 @@ function Dashboard({ user }: { user: User }) {
                     <DropdownMenu>
                       <DropdownMenuTrigger asChild>
                         <Button variant="outline" className="gap-2 w-full sm:w-auto justify-center">
-                          <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          {columnsLoading ? <Spinner aria-label="Loading columns" /> : <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 17V7m0 10a2 2 0 01-2 2H5a2 2 0 01-2-2V7a2 2 0 012-2h2a2 2 0 012 2m0 10a2 2 0 002 2h2a2 2 0 002-2M9 7a2 2 0 012-2h2a2 2 0 012 2m0 10V7m0 10a2 2 0 002 2h2a2 2 0 002-2V7a2 2 0 00-2-2h-2a2 2 0 00-2 2" />
-                          </svg>
+                          </svg>}
                           Columns
                         </Button>
                       </DropdownMenuTrigger>
@@ -1030,9 +1055,11 @@ function Dashboard({ user }: { user: User }) {
 
             <TranslationGrid
               data={filteredTranslations}
+              viewKey={JSON.stringify([selectedProject, searchQuery, filterMode])}
               languages={gridLanguages}
               projectId={selectedProject}
               onOpenAllLanguages={openAllLanguagesPanel}
+              onTranslationSaved={handleTranslationSaved}
               onDeletedKeys={handleDeletedKeys}
               allowCellEditing={canEditCells && editableLanguageSet.size > 0}
               editableLanguages={editableLanguageSet}
@@ -1043,14 +1070,13 @@ function Dashboard({ user }: { user: User }) {
           <SidePanel
             open={panelOpen}
             onOpenChange={setPanelOpen}
-            title={panelKeyIndex != null ? filteredTranslations[panelKeyIndex]?.key : 'All Languages'}
-            description={panelKeyIndex != null ? 'Edit values for all languages' : undefined}
+            title={panelRow?.key ?? 'All Languages'}
+            description={panelRow ? 'Edit values for all languages' : undefined}
           >
-            {panelKeyIndex != null && (
+            {panelRow && (
               <div className="space-y-3">
                 {sortedLanguages.map((lang) => {
-                  const row = filteredTranslations[panelKeyIndex!];
-                  const current = row?.translations[lang.code]?.value || '';
+                  const current = panelRow.translations[lang.code]?.value || '';
                   return (
                     <div key={lang.code}>
                       <label className="block text-xs font-medium text-muted-foreground mb-1">
@@ -1529,8 +1555,8 @@ function Dashboard({ user }: { user: User }) {
                   try {
                     setLangSubmitting(true);
                     const code = newLangCode.trim();
-                    await addLanguage(selectedProject, code, newLangName.trim() || undefined);
-                    await loadProjectData(selectedProject);
+                    const added = toLanguage(await addLanguage(selectedProject, code, newLangName.trim() || undefined));
+                    updateLanguages(selectedProject, current => [...current.filter(l => l.id !== added.id), added]);
                     setNewLangCode('');
                     setNewLangName('');
                     toast({ title: 'Language added', description: `Added ${code.toUpperCase()}`, variant: 'success' });
@@ -1573,8 +1599,9 @@ function Dashboard({ user }: { user: User }) {
                             if (!selectedProject) return;
                             try {
                               setLangSubmitting(true);
-                              await updateLanguageName(selectedProject, lang.code, editingLangName.trim() || null);
-                              await loadProjectData(selectedProject);
+                              const name = editingLangName.trim() || null;
+                              await updateLanguageName(selectedProject, lang.code, name);
+                              updateLanguages(selectedProject, current => current.map(l => (l.id === lang.id ? { ...l, name } : l)));
                               setEditingLang(null);
                               setEditingLangName('');
                               toast({ title: 'Saved', description: 'Language name updated', variant: 'success' });
@@ -1613,8 +1640,9 @@ function Dashboard({ user }: { user: User }) {
                           if (!selectedProject) return;
                           try {
                             setLangSubmitting(true);
-                            await updateLanguageName(selectedProject, lang.code, editingLangName.trim() || null);
-                            await loadProjectData(selectedProject);
+                            const name = editingLangName.trim() || null;
+                            await updateLanguageName(selectedProject, lang.code, name);
+                            updateLanguages(selectedProject, current => current.map(l => (l.id === lang.id ? { ...l, name } : l)));
                             setEditingLang(null);
                             setEditingLangName('');
                             toast({ title: 'Saved', description: 'Language name updated', variant: 'success' });
@@ -1642,7 +1670,10 @@ function Dashboard({ user }: { user: User }) {
                         try {
                           setLangSubmitting(true);
                           await deleteLanguage(selectedProject, lang.code);
-                          await loadProjectData(selectedProject);
+                          updateLanguages(selectedProject, current => current.filter(l => l.id !== lang.id));
+                          if (selectedProjectRef.current === selectedProject) {
+                            setGrid(current => removeColumn(current, lang.code));
+                          }
                           toast({ title: 'Language removed', description: `Removed ${lang.code.toUpperCase()}`, variant: 'success' });
                         } catch (e) {
                           console.error(e);
@@ -1695,7 +1726,7 @@ function Dashboard({ user }: { user: User }) {
                     setProjects(refreshed);
                     selectProject('');
                     setLanguages([]);
-                    setTranslations([]);
+                    setGrid(EMPTY_GRID);
                     setIsDeleteProjectOpen(false);
                     setConfirmProjectName('');
                     toast({ title: 'Project deleted', description: `${proj.name} deleted`, variant: 'success' });

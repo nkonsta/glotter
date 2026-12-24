@@ -51,14 +51,17 @@ The core of the app is a grid where:
 - Changes are immediately saved to Supabase with optimistic UI updates
 
 **Database Query Strategy:**
-- Uses a single embedded query to fetch translation keys with their translations (lib/translations.ts:19-24)
-- Parallel fetching of languages and translations for performance (app/page.tsx:86-89)
+- Uses a single embedded query to fetch translation keys with their translations (`lib/translationGrid.ts`)
+- The first page returns the exact key count; the remaining pages load in parallel with a small concurrency limit
+- Only visible languages are fetched. Showing another column fetches just that language and merges it in; hiding one makes no request
 - Data is transformed client-side into a grid structure (TranslationRow type)
 
 ### Important Code Locations
 
 **Core Data Layer (lib/):**
 - `lib/supabase.ts` - Supabase client initialization and TypeScript type definitions for database schema
+- `lib/translationGrid.ts` - Paged grid fetch shared by the dashboard and the export API
+- `lib/gridData.ts` - Pure updates to the loaded grid (add/remove columns, save a cell, add a key, search and filter)
 - `lib/translations.ts` - All database query functions (getTranslationsGrid, updateTranslation, createTranslation, getProjects, getProjectLanguages)
 
 **Main Components:**
@@ -78,17 +81,15 @@ See README.md lines 116-159 for full schema SQL.
 
 ### State Management
 
-**app/page.tsx manages:**
+**app/dashboard/page.tsx manages:**
 - Selected project
-- All translations data (fetched once, filtered client-side)
+- All loaded rows and language columns (`GridData`); the grid component keeps no copy
 - Search query and filter mode (all/missing/complete)
 - Filtered translations derived from main data + filters
 
 **components/TranslationGrid.tsx manages:**
-- Table data (synced with parent via useEffect)
-- Editing cell state (which cell is being edited)
-- Edit value (current value being typed)
-- Pagination state (current page, page size)
+- Editing cell and row selection, both tracked by key id
+- Pagination state (current page, page size); resets when `viewKey` changes
 
 ### Performance Considerations
 
@@ -105,7 +106,7 @@ See README.md lines 116-159 for full schema SQL.
 4. Check if translation exists:
    - If `translation_id` exists → call `updateTranslation()`
    - If no `translation_id` → call `createTranslation()`
-5. Update local state optimistically
+5. Report the saved value to the dashboard via `onTranslationSaved`
 6. Grid re-renders with new value
 
 ### Implemented Features
@@ -202,8 +203,8 @@ All dropdowns follow this pattern (project selector, page size, columns, export)
 
 The grid uses TanStack Table with memoized columns. When adding features:
 - Update column definitions in useMemo to prevent unnecessary re-renders
-- Maintain the actualRowIndex calculation for pagination (startIndex + displayRowIndex)
-- Keep optimistic updates for immediate user feedback
+- Identify rows by `key_id`, never by index: rows move when filters, columns or keys change
+- Change row data only through the dashboard's `GridData`, so search and filters see the edit
 
 ## TypeScript Configuration
 
