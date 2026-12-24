@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import Image from 'next/image';
 import packageJson from '@/package.json';
 import { getProjects, getProjectLanguages, getTranslationsGrid, exportProjectTranslations, ExportRequestError, createTranslationKey, createProject, addLanguage, deleteLanguage, deleteProject, updateLanguageName, bulkUpsertTranslations, deleteMissingTranslations, getProjectMembership, type ProjectMembership } from '@/lib/translations';
@@ -46,6 +46,7 @@ import {
 } from '@/lib/ai/client';
 
 const FALLBACK_NONE = '__none__';
+const NO_KEY_IDS: ReadonlySet<string> = new Set();
 const VISIBLE_KEY_PREFIX = 'glotter-visible-langs-';
 
 function readSavedVisibleLanguages(projectId: string): string[] {
@@ -127,7 +128,7 @@ function Dashboard({ user }: { user: User }) {
   const [searchQuery, setSearchQuery] = useState('');
   const [filterMode, setFilterMode] = useState<GridFilterMode>('all');
   // Rows edited under the current search and filter; they stay listed until either changes.
-  const [editedKeyIds, setEditedKeyIds] = useState<ReadonlySet<string>>(new Set());
+  const [editedKeyIds, setEditedKeyIds] = useState(NO_KEY_IDS);
   // Columns visibility handled via DropdownMenu
   const [isAddKeyOpen, setIsAddKeyOpen] = useState(false);
   const [newKeyName, setNewKeyName] = useState('');
@@ -252,7 +253,7 @@ function Dashboard({ user }: { user: User }) {
   const chooseVisibleLanguages = (next: Set<string>) => {
     if (!selectedProject) return;
     setVisibleLanguageChoice({ projectId: selectedProject, codes: next });
-    setEditedKeyIds(new Set());
+    setEditedKeyIds(NO_KEY_IDS);
     try {
       if (typeof window !== 'undefined') {
         window.localStorage.setItem(
@@ -303,9 +304,11 @@ function Dashboard({ user }: { user: User }) {
   const canManageKeys = isPlatformAdmin || isOwner;
   const canAddKey = isPlatformAdmin || isOwner;
   const hasProjectActions = canManageMembers || canManageLanguages || canDeleteProject;
+  // The search box updates at once; filtering and redrawing the grid follow without blocking typing.
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const filteredTranslations = useMemo(
-    () => filterRows(translations, gridLanguages.map((lang) => lang.code), searchQuery, filterMode, editedKeyIds),
-    [translations, gridLanguages, searchQuery, filterMode, editedKeyIds]
+    () => filterRows(translations, gridLanguages.map((lang) => lang.code), deferredSearchQuery, filterMode, editedKeyIds),
+    [translations, gridLanguages, deferredSearchQuery, filterMode, editedKeyIds]
   );
 
   useEffect(() => {
@@ -520,10 +523,25 @@ function Dashboard({ user }: { user: User }) {
     }
   }
 
-  function openAllLanguagesPanel(keyId: string) {
+  // The grid is memoized, so the callbacks passed to it must be stable.
+  const openAllLanguagesPanel = useCallback((keyId: string) => {
     setPanelKeyId(keyId);
     setPanelOpen(true);
-  }
+  }, []);
+
+  const handleTranslationSaved = useCallback((keyId: string, langCode: string, saved: { translation_id: string; value: string }) => {
+    setGrid(current => setCell(current, keyId, langCode, saved));
+    setEditedKeyIds(current => new Set(current).add(keyId));
+  }, []);
+
+  const handleDeletedKeys = useCallback((keyIds: string[]) => {
+    if (keyIds.length === 0) return;
+    const deleted = new Set(keyIds);
+    setGrid(prev => ({ ...prev, rows: prev.rows.filter(r => !deleted.has(r.key_id)) }));
+    const msg = `${keyIds.length} key${keyIds.length > 1 ? 's' : ''} deleted`;
+    setLiveMessage(msg);
+    toast({ title: 'Deleted', description: msg, variant: 'success' });
+  }, [toast]);
 
   // Counted from the loaded grid when it has the fallback column; otherwise from a one-off fetch.
   const fallbackMissingCount = useMemo(() => {
@@ -557,7 +575,7 @@ function Dashboard({ user }: { user: User }) {
     selectedProjectRef.current = projectId;
     setSelectedProject(projectId);
     setLoading(projectId !== '');
-    setEditedKeyIds(new Set());
+    setEditedKeyIds(NO_KEY_IDS);
     setPanelOpen(false);
     setIsManageLangsOpen(false);
     setIsDeleteProjectOpen(false);
@@ -577,20 +595,6 @@ function Dashboard({ user }: { user: User }) {
   // Applies a language change locally, unless the user has moved to another project meanwhile.
   function updateLanguages(projectId: string, update: (current: Language[]) => Language[]) {
     if (selectedProjectRef.current === projectId) setLanguages(update);
-  }
-
-  function handleTranslationSaved(keyId: string, langCode: string, saved: { translation_id: string; value: string }) {
-    setGrid(current => setCell(current, keyId, langCode, saved));
-    setEditedKeyIds(current => new Set(current).add(keyId));
-  }
-
-  function handleDeletedKeys(keyIds: string[]) {
-    if (!keyIds || keyIds.length === 0) return;
-    const deleted = new Set(keyIds);
-    setGrid(prev => ({ ...prev, rows: prev.rows.filter(r => !deleted.has(r.key_id)) }));
-    const msg = `${keyIds.length} key${keyIds.length > 1 ? 's' : ''} deleted`;
-    setLiveMessage(msg);
-    toast({ title: 'Deleted', description: msg, variant: 'success' });
   }
 
   if (error) {
@@ -944,7 +948,7 @@ function Dashboard({ user }: { user: User }) {
                     value={searchQuery}
                     onChange={(e) => {
                       setSearchQuery(e.target.value);
-                      setEditedKeyIds(new Set());
+                      setEditedKeyIds(NO_KEY_IDS);
                     }}
                     className="w-full px-4 py-2 pl-10 border border-border rounded-lg bg-surface focus:outline-none focus:ring-2 focus:ring-primary focus:border-primary transition-all text-sm"
                   />
@@ -959,7 +963,7 @@ function Dashboard({ user }: { user: User }) {
                     value={filterMode}
                     onValueChange={(v) => {
                       setFilterMode(v as GridFilterMode);
-                      setEditedKeyIds(new Set());
+                      setEditedKeyIds(NO_KEY_IDS);
                     }}
                     options={[
                       { value: 'all', label: 'All' },
@@ -1055,7 +1059,7 @@ function Dashboard({ user }: { user: User }) {
 
             <TranslationGrid
               data={filteredTranslations}
-              viewKey={JSON.stringify([selectedProject, searchQuery, filterMode])}
+              viewKey={JSON.stringify([selectedProject, deferredSearchQuery, filterMode])}
               languages={gridLanguages}
               projectId={selectedProject}
               onOpenAllLanguages={openAllLanguagesPanel}

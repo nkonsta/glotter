@@ -32,7 +32,8 @@ Required environment variables:
 - **Next.js 15** with App Router and React Server Components
 - **TypeScript** with strict mode enabled
 - **Supabase** for backend and database (PostgreSQL)
-- **TanStack Table** for data grid rendering and performance
+- **TanStack Table** for the grid's column and row model
+- **TanStack Virtual** for rendering only the visible rows on large pages
 - **Tailwind CSS 4** for styling
 
 ### Key Architecture Patterns
@@ -66,7 +67,8 @@ The core of the app is a grid where:
 
 **Main Components:**
 - `app/page.tsx` - Main application page with project selector, search/filter UI, and state management
-- `components/TranslationGrid.tsx` - Interactive grid component with inline editing, pagination, and TanStack Table integration
+- `components/TranslationGrid.tsx` - Interactive grid: editing and selection state, pagination, virtual scrolling, bulk and AI dialogs
+- `components/TranslationGridRow.tsx` - One memoized row with its cells and inline editor
 
 ### Database Schema
 
@@ -96,7 +98,8 @@ See README.md lines 116-159 for full schema SQL.
 - Pagination is implemented with default 50 items per page (adjustable to 25/50/100/200)
 - Search and filtering happen client-side (full dataset is fetched once)
 - For projects with 5000+ keys, consider implementing server-side pagination or virtual scrolling
-- TanStack Table handles rendering optimization
+- Rows are memoized, and pages above 100 rows render only the rows near the viewport
+- Search uses `useDeferredValue`, so typing does not wait for the grid
 
 ### Translation Editing Workflow
 
@@ -201,8 +204,9 @@ All dropdowns follow this pattern (project selector, page size, columns, export)
 
 ### Modifying the Translation Grid
 
-The grid uses TanStack Table with memoized columns. When adding features:
-- Update column definitions in useMemo to prevent unnecessary re-renders
+When adding features:
+- Props passed to `TranslationGrid` and `TranslationGridRow` must keep their identity between renders (`useCallback`/`useMemo`), or every row re-renders
+- Do not render cells through `flexRender`: it mounts the cell function as a component, so a rebuilt column remounts every cell and discards text being typed
 - Identify rows by `key_id`, never by index: rows move when filters, columns or keys change
 - Change row data only through the dashboard's `GridData`, so search and filters see the edit
 
