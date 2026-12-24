@@ -1,5 +1,5 @@
 import { supabase, TranslationRow, Project, ProjectLanguage } from './supabase';
-import { fetchTranslationsGrid } from './translationGrid';
+import { fetchTranslationsGrid, type FetchTranslationsGridOptions, type GridLanguage } from './translationGrid';
 import type { ExportFormat } from './importExport';
 
 export type ProjectRole = 'owner' | 'member';
@@ -80,11 +80,10 @@ export async function exportProjectTranslations(
 }
 
 /**
- * Fetch translations for a project in grid format.
- * Optionally filters to a subset of language codes to reduce payload.
+ * Fetch translations for the given project languages in grid format.
  */
-export async function getTranslationsGrid(projectId: string, languageCodes?: string[], onProgress?: (loaded: number) => void): Promise<TranslationRow[]> {
-  return fetchTranslationsGrid(supabase, projectId, languageCodes, onProgress);
+export async function getTranslationsGrid(projectId: string, languages: GridLanguage[], options?: Pick<FetchTranslationsGridOptions, 'onProgress' | 'signal'>): Promise<TranslationRow[]> {
+  return fetchTranslationsGrid(supabase, projectId, languages, options);
 }
 
 /**
@@ -436,6 +435,10 @@ export async function bulkUpsertTranslations(
 
   if (typeof count !== 'number') {
     throw new Error('Translation bulk save did not return a count.');
+  }
+  // The route skips entries whose language is no longer active.
+  if (count < entries.length) {
+    throw new Error(`Only ${count} of ${entries.length} translations were saved.`);
   }
 
   return count;

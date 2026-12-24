@@ -3,6 +3,7 @@ export type FakeQueryCall = {
   table: string;
   columns?: string;
   head?: boolean;
+  count?: string;
   filters: Record<string, unknown>;
   ins: Record<string, unknown[]>;
   update?: Record<string, unknown>;
@@ -18,8 +19,9 @@ class FakeQuery {
     private readonly resolve: (call: FakeQueryCall) => FakeQueryResult
   ) {}
 
-  select(columns: string, options?: { head?: boolean }) {
+  select(columns: string, options?: { head?: boolean; count?: string }) {
     this.call.columns = columns;
+    if (options?.count) this.call.count = options.count;
     if (options?.head) this.call.head = true;
     return this;
   }

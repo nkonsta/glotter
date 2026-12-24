@@ -32,7 +32,8 @@ Required environment variables:
 - **Next.js 15** with App Router and React Server Components
 - **TypeScript** with strict mode enabled
 - **Supabase** for backend and database (PostgreSQL)
-- **TanStack Table** for data grid rendering and performance
+- **TanStack Table** for the grid's column and row model
+- **TanStack Virtual** for rendering only the visible rows on large pages
 - **Tailwind CSS 4** for styling
 
 ### Key Architecture Patterns
@@ -51,19 +52,23 @@ The core of the app is a grid where:
 - Changes are immediately saved to Supabase with optimistic UI updates
 
 **Database Query Strategy:**
-- Uses a single embedded query to fetch translation keys with their translations (lib/translations.ts:19-24)
-- Parallel fetching of languages and translations for performance (app/page.tsx:86-89)
+- Uses a single embedded query to fetch translation keys with their translations (`lib/translationGrid.ts`)
+- The first page returns the exact key count; the remaining pages load in parallel with a small concurrency limit
+- Only visible languages are fetched. Showing another column fetches just that language and merges it in; hiding one makes no request
 - Data is transformed client-side into a grid structure (TranslationRow type)
 
 ### Important Code Locations
 
 **Core Data Layer (lib/):**
 - `lib/supabase.ts` - Supabase client initialization and TypeScript type definitions for database schema
+- `lib/translationGrid.ts` - Paged grid fetch shared by the dashboard and the export API
+- `lib/gridData.ts` - Pure updates to the loaded grid (add/remove columns, save a cell, add a key, search and filter)
 - `lib/translations.ts` - All database query functions (getTranslationsGrid, updateTranslation, createTranslation, getProjects, getProjectLanguages)
 
 **Main Components:**
 - `app/page.tsx` - Main application page with project selector, search/filter UI, and state management
-- `components/TranslationGrid.tsx` - Interactive grid component with inline editing, pagination, and TanStack Table integration
+- `components/TranslationGrid.tsx` - Interactive grid: editing and selection state, pagination, virtual scrolling, bulk and AI dialogs
+- `components/TranslationGridRow.tsx` - One memoized row with its cells and inline editor
 
 ### Database Schema
 
@@ -78,34 +83,33 @@ See README.md lines 116-159 for full schema SQL.
 
 ### State Management
 
-**app/page.tsx manages:**
+**app/dashboard/page.tsx manages:**
 - Selected project
-- All translations data (fetched once, filtered client-side)
+- All loaded rows and language columns (`GridData`); the grid component keeps no copy
 - Search query and filter mode (all/missing/complete)
 - Filtered translations derived from main data + filters
 
 **components/TranslationGrid.tsx manages:**
-- Table data (synced with parent via useEffect)
-- Editing cell state (which cell is being edited)
-- Edit value (current value being typed)
-- Pagination state (current page, page size)
+- Editing cell and row selection, both tracked by key id
+- Pagination state (current page, page size); resets when `viewKey` changes
 
 ### Performance Considerations
 
 - Pagination is implemented with default 50 items per page (adjustable to 25/50/100/200)
 - Search and filtering happen client-side (full dataset is fetched once)
 - For projects with 5000+ keys, consider implementing server-side pagination or virtual scrolling
-- TanStack Table handles rendering optimization
+- Rows are memoized, and pages above 100 rows render only the rows near the viewport
+- Search uses `useDeferredValue`, so typing does not wait for the grid
 
 ### Translation Editing Workflow
 
 1. User clicks a cell → Component enters edit mode with current value
 2. User types changes in textarea
-3. User presses Enter → `handleSave()` is called
+3. User presses Enter or leaves the cell → `handleSave()` is called; an unchanged value closes the editor without saving
 4. Check if translation exists:
    - If `translation_id` exists → call `updateTranslation()`
    - If no `translation_id` → call `createTranslation()`
-5. Update local state optimistically
+5. Report the saved value to the dashboard via `onTranslationSaved`
 6. Grid re-renders with new value
 
 ### Implemented Features
@@ -200,10 +204,11 @@ All dropdowns follow this pattern (project selector, page size, columns, export)
 
 ### Modifying the Translation Grid
 
-The grid uses TanStack Table with memoized columns. When adding features:
-- Update column definitions in useMemo to prevent unnecessary re-renders
-- Maintain the actualRowIndex calculation for pagination (startIndex + displayRowIndex)
-- Keep optimistic updates for immediate user feedback
+When adding features:
+- Props passed to `TranslationGrid` and `TranslationGridRow` must keep their identity between renders (`useCallback`/`useMemo`), or every row re-renders
+- Do not render cells through `flexRender`: it mounts the cell function as a component, so a rebuilt column remounts every cell and discards text being typed
+- Identify rows by `key_id`, never by index: rows move when filters, columns or keys change
+- Change row data only through the dashboard's `GridData`, so search and filters see the edit
 
 ## TypeScript Configuration
 

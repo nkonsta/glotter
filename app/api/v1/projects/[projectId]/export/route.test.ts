@@ -61,6 +61,7 @@ function setup(options: { keyRows?: KeyRow[]; membership?: { role: string; view_
         const languageIds = call.ins['translations.project_language_id'] as string[];
         const [from, to] = call.range ?? [0, 999];
         return {
+          count: call.count ? translationKeys.length : null,
           data: translationKeys.slice(from, to + 1).map((key) => ({
             ...key,
             translations: key.translations.filter((t) => languageIds.includes(t.project_language_id)),

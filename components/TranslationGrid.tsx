@@ -1,30 +1,37 @@
 'use client';
 
-import { useState, useEffect, useMemo, useCallback } from 'react';
-import type { KeyboardEvent } from 'react';
+import { memo, useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from 'react';
+import type { ReactNode } from 'react';
 import {
   useReactTable,
   getCoreRowModel,
   flexRender,
-  createColumnHelper,
   ColumnDef,
 } from '@tanstack/react-table';
+import { defaultRangeExtractor, useWindowVirtualizer } from '@tanstack/react-virtual';
 import { supabase, type TranslationRow } from '@/lib/supabase';
 import { updateTranslation, createTranslation, deleteTranslationKeys } from '@/lib/translations';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/Dialog';
 import { Button } from '@/components/ui/Button';
-import { Tooltip, TooltipContent, TooltipTrigger, TooltipProvider } from '@/components/ui/Tooltip';
-import { Languages, WandSparkles } from 'lucide-react';
+import { TooltipProvider } from '@/components/ui/Tooltip';
+import { TranslationGridRow } from '@/components/TranslationGridRow';
 import { useToast } from '@/components/ui/Toast';
 import { chunkAiTargetLanguages } from '@/lib/ai/limits';
 import { AiTranslateApiError, requestAiTranslations } from '@/lib/ai/client';
 import type { AiTranslateResponseBody } from '@/lib/ai/types';
 
+const VIRTUALIZE_ABOVE_ROWS = 100;
+/** Height of a row whose texts fit on one line; other rows are measured once rendered. */
+const ESTIMATED_ROW_HEIGHT = 69;
+
 interface TranslationGridProps {
   data: TranslationRow[];
+  /** Identifies the current project, search and filter; page and selection reset when it changes. */
+  viewKey: string;
   languages: Array<{ code: string; name: string | null }>;
   projectId: string;
-  onOpenAllLanguages?: (rowIndex: number) => void;
+  onOpenAllLanguages?: (keyId: string) => void;
+  onTranslationSaved: (keyId: string, langCode: string, saved: { translation_id: string; value: string }) => void;
   onDeletedKeys?: (keyIds: string[]) => void;
   allowCellEditing: boolean;
   editableLanguages: Set<string>;
@@ -32,28 +39,35 @@ interface TranslationGridProps {
   allowAiActions: boolean;
 }
 
-export default function TranslationGrid({ data, languages, projectId, onOpenAllLanguages, onDeletedKeys, allowCellEditing, editableLanguages, allowRowSelection, allowAiActions }: TranslationGridProps) {
+function TranslationGrid({ data, viewKey, languages, projectId, onOpenAllLanguages, onTranslationSaved, onDeletedKeys, allowCellEditing, editableLanguages, allowRowSelection, allowAiActions }: TranslationGridProps) {
   const { toast } = useToast();
-  const [tableData, setTableData] = useState(data);
-  const [editingCell, setEditingCell] = useState<{ row: number; col: string } | null>(null);
-  const [currentPage, setCurrentPage] = useState(1);
+  const [editingCell, setEditingCell] = useState<{ keyId: string; col: string } | null>(null);
+  const [requestedPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
-  const [selectedRows, setSelectedRows] = useState<Set<number>>(new Set());
+  const [selectedKeyIds, setSelectedKeyIds] = useState<Set<string>>(new Set());
   const [showPageSizeMenu, setShowPageSizeMenu] = useState(false);
   // Keyboard nav removed; keep simple click-to-edit
   // Shift-click range selection removed
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   // Per-row AI dialog state
-  const [aiDialog, setAiDialog] = useState<{ open: boolean; rowIndex: number | null }>(() => ({ open: false, rowIndex: null }));
+  const [aiDialog, setAiDialog] = useState<{ open: boolean; keyId: string | null }>(() => ({ open: false, keyId: null }));
   const [aiSourceLang, setAiSourceLang] = useState<string>('en');
   const [aiTargets, setAiTargets] = useState<Set<string>>(new Set());
   const [aiBusy, setAiBusy] = useState(false);
   const [aiPreview, setAiPreview] = useState<Record<string, string> | null>(null); // lang -> suggestion
 
+  const [currentViewKey, setCurrentViewKey] = useState(viewKey);
+  if (viewKey !== currentViewKey) {
+    setCurrentViewKey(viewKey);
+    setCurrentPage(1);
+    setSelectedKeyIds(new Set());
+    setEditingCell(null);
+  }
+
   useEffect(() => {
     if (!allowRowSelection) {
-      setSelectedRows(new Set());
+      setSelectedKeyIds(new Set());
       setDeleteDialogOpen(false);
     }
   }, [allowRowSelection]);
@@ -61,7 +75,7 @@ export default function TranslationGrid({ data, languages, projectId, onOpenAllL
   useEffect(() => {
     if (!allowCellEditing) {
       setEditingCell(null);
-      setAiDialog({ open: false, rowIndex: null });
+      setAiDialog({ open: false, keyId: null });
       setAiPreview(null);
       return;
     }
@@ -70,95 +84,62 @@ export default function TranslationGrid({ data, languages, projectId, onOpenAllL
     }
   }, [allowCellEditing, editableLanguages, editingCell]);
 
-  const totalPages = Math.ceil(tableData.length / pageSize);
+  const totalPages = Math.max(1, Math.ceil(data.length / pageSize));
+  const currentPage = Math.min(requestedPage, totalPages);
   const startIndex = (currentPage - 1) * pageSize;
   const endIndex = startIndex + pageSize;
-  const paginatedData = useMemo(() => tableData.slice(startIndex, endIndex), [tableData, startIndex, endIndex]);
+  const paginatedData = useMemo(() => data.slice(startIndex, endIndex), [data, startIndex, endIndex]);
+  // Only rows still listed count as selected, so bulk actions never touch rows the user cannot see.
+  const selectedRows = useMemo(
+    () => (selectedKeyIds.size === 0 ? [] : data.filter(row => selectedKeyIds.has(row.key_id))),
+    [data, selectedKeyIds]
+  );
+  const allPageRowsSelected = paginatedData.length > 0 && paginatedData.every(row => selectedKeyIds.has(row.key_id));
+  const aiRow = aiDialog.keyId ? data.find(row => row.key_id === aiDialog.keyId) : undefined;
 
-  // Update tableData when data prop changes (from filtering/searching)
-  useEffect(() => {
-    setTableData(data);
-    setCurrentPage(1); // Reset to first page when data changes
-    setSelectedRows(new Set()); // Clear selection when data changes
-  }, [data]);
-
-  // Keyboard navigation logic removed
-
-  const toggleRowSelection = useCallback((rowIndex: number) => {
+  const toggleRowSelection = useCallback((keyId: string) => {
     if (!allowRowSelection) return;
-    setSelectedRows(prev => {
+    setSelectedKeyIds(prev => {
       const next = new Set(prev);
-      if (next.has(rowIndex)) {
-        next.delete(rowIndex);
-      } else {
-        next.add(rowIndex);
-      }
+      if (!next.delete(keyId)) next.add(keyId);
       return next;
     });
   }, [allowRowSelection]);
 
-  // Range selection removed
-
   const toggleAllRows = useCallback(() => {
     if (!allowRowSelection) return;
-    setSelectedRows(prev => {
-      if (prev.size === paginatedData.length) {
-        return new Set();
-      }
-      const allIndices = paginatedData.map((_, idx) => startIndex + idx);
-      return new Set(allIndices);
-    });
-  }, [allowRowSelection, paginatedData, startIndex]);
+    setSelectedKeyIds(allPageRowsSelected ? new Set() : new Set(paginatedData.map(row => row.key_id)));
+  }, [allowRowSelection, allPageRowsSelected, paginatedData]);
 
-  const handleCellClick = useCallback((actualRowIndex: number, langCode: string) => {
+  const handleCellClick = useCallback((keyId: string, langCode: string) => {
     if (!allowCellEditing || !editableLanguages.has(langCode)) return;
-    setEditingCell({ row: actualRowIndex, col: langCode });
+    setEditingCell({ keyId, col: langCode });
   }, [allowCellEditing, editableLanguages]);
 
-  const handleSave = useCallback(async (actualRowIndex: number, langCode: string, newValue: string) => {
-    if (!allowCellEditing || !editableLanguages.has(langCode)) return;
-    const row = tableData[actualRowIndex];
+  // Leaves the cell alone if the user has already moved on to another one.
+  const closeEditor = useCallback((keyId: string, langCode: string) => {
+    setEditingCell(current => (current?.keyId === keyId && current.col === langCode ? null : current));
+  }, []);
+
+  const handleSave = useCallback(async (row: TranslationRow, langCode: string, newValue: string): Promise<boolean> => {
+    if (!allowCellEditing || !editableLanguages.has(langCode)) return false;
     const translation = row.translations[langCode];
+    const args = {
+      projectId,
+      keyId: row.key_id,
+      projectLanguageId: translation.language_id,
+      languageCode: langCode.toLowerCase(),
+      value: newValue,
+    };
 
     try {
-      let nextTranslationId = translation.translation_id;
+      const translationId = translation.translation_id
+        ? await updateTranslation({ ...args, translationId: translation.translation_id })
+        : await createTranslation(args);
 
-      if (translation.translation_id) {
-        // Update existing translation
-        nextTranslationId = await updateTranslation({
-          projectId,
-          keyId: row.key_id,
-          projectLanguageId: translation.language_id,
-          languageCode: langCode.toLowerCase(),
-          translationId: translation.translation_id,
-          value: newValue,
-        });
-      } else {
-        // Create new translation (or update existing if race condition)
-        nextTranslationId = await createTranslation({
-          projectId,
-          keyId: row.key_id,
-          projectLanguageId: translation.language_id,
-          languageCode: langCode.toLowerCase(),
-          value: newValue,
-        });
-      }
-
-      // Update local state
-      const newData = [...tableData];
-      newData[actualRowIndex] = {
-        ...row,
-        translations: {
-          ...row.translations,
-          [langCode]: {
-            ...translation,
-            translation_id: nextTranslationId,
-            value: newValue
-          }
-        }
-      };
-      setTableData(newData);
-      setEditingCell(null);
+      onTranslationSaved(row.key_id, langCode, { translation_id: translationId, value: newValue });
+      closeEditor(row.key_id, langCode);
+      return true;
     } catch (error) {
       const description = error instanceof Error
         ? error.message
@@ -171,222 +152,121 @@ export default function TranslationGrid({ data, languages, projectId, onOpenAllL
         description: description && description !== '{}' ? description : 'Failed to save translation. Please try again.',
         variant: 'error',
       });
+      return false;
     }
-  }, [allowCellEditing, editableLanguages, projectId, tableData, toast]);
+  }, [allowCellEditing, closeEditor, editableLanguages, onTranslationSaved, projectId, toast]);
 
-  const handleKeyDown = useCallback((e: KeyboardEvent<HTMLTextAreaElement>, rowIndex: number, langCode: string, currentValue: string) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      handleSave(rowIndex, langCode, currentValue);
-    } else if (e.key === 'Escape') {
-      setEditingCell(null);
-    }
-  }, [handleSave]);
+  const openAiDialog = useCallback((row: TranslationRow) => {
+    const source = languages.find(l => l.code.toLowerCase() === 'en')?.code || languages[0]?.code || 'en';
+    setAiSourceLang(source);
+    setAiTargets(new Set(
+      languages
+        .map(l => l.code)
+        .filter(code => code !== source && editableLanguages.has(code) && !row.translations[code]?.value)
+    ));
+    setAiPreview(null);
+    setAiDialog({ open: true, keyId: row.key_id });
+  }, [editableLanguages, languages]);
 
-  const columnHelper = createColumnHelper<TranslationRow>();
+  // Column definitions describe the headers; TranslationGridRow renders the cells so rows can be memoized.
+  const columns = useMemo<ColumnDef<TranslationRow, unknown>[]>(() => [
+    ...(allowRowSelection ? [{ id: 'select' }] : []),
+    { id: 'key', header: 'Key' },
+    ...languages.map((lang): ColumnDef<TranslationRow, unknown> => ({
+      id: `lang:${lang.code}`,
+      header: () => (
+        <div className="text-center">
+          <div className="label-mono font-medium text-muted-foreground text-xs">{lang.code}</div>
+          {lang.name && <div className="text-xs font-normal text-muted mt-0.5">{lang.name}</div>}
+        </div>
+      ),
+    })),
+  ], [allowRowSelection, languages]);
 
-  const canUseAiRow = allowAiActions;
-
-  const columns = useMemo<ColumnDef<TranslationRow, unknown>[]>(() => {
-    const colDefs: ColumnDef<TranslationRow, unknown>[] = [];
-
-    if (allowRowSelection) {
-      const selectColumn = columnHelper.display({
-        id: 'select',
-        header: () => (
-          <input
-            type="checkbox"
-            checked={selectedRows.size === paginatedData.length && paginatedData.length > 0}
-              onChange={toggleAllRows}
-              aria-label="Select all rows"
-              className="w-4 h-4 text-primary border border-border rounded focus:ring-2 focus:ring-primary cursor-pointer bg-surface"
-            />
-          ),
-          cell: info => {
-            const displayRowIndex = info.row.index;
-            const actualRowIndex = startIndex + displayRowIndex;
-            return (
-              <input
-                type="checkbox"
-                checked={selectedRows.has(actualRowIndex)}
-                onChange={() => toggleRowSelection(actualRowIndex)}
-                aria-label={`Select row ${tableData[actualRowIndex]?.key}`}
-                className="w-4 h-4 text-primary border border-border rounded focus:ring-2 focus:ring-primary cursor-pointer bg-surface"
-              />
-            );
-          },
-        });
-      colDefs.push(selectColumn as ColumnDef<TranslationRow, unknown>);
-    }
-
-    const keyColumn = columnHelper.accessor(row => row.key, {
-      id: 'key',
-      header: 'Key',
-      cell: info => {
-        const displayRowIndex = info.row.index;
-        const actualRowIndex = startIndex + displayRowIndex;
-        const keyValue = info.getValue() as string;
-        return (
-          <div className="group/ky flex items-center justify-between gap-2 min-w-[140px] sm:min-w-[180px] max-w-[220px] sm:max-w-[240px]">
-            <div className="font-medium text-foreground tracking-tight text-sm break-words">
-              {keyValue}
-            </div>
-            {onOpenAllLanguages && (
-              <div className="opacity-100 sm:opacity-0 sm:group-hover/ky:opacity-100 transition-opacity flex items-center gap-2">
-                {onOpenAllLanguages && (
-                  <TooltipProvider>
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <button
-                          onClick={() => onOpenAllLanguages(actualRowIndex)}
-                          className="text-muted hover:text-foreground transition-colors"
-                          aria-label="Edit all languages for this key"
-                        >
-                          <Languages className="h-4 w-4" />
-                        </button>
-                      </TooltipTrigger>
-                      <TooltipContent>Edit all languages</TooltipContent>
-                    </Tooltip>
-                  </TooltipProvider>
-                )}
-              </div>
-            )}
-          </div>
-        );
-      },
-    });
-    colDefs.push(keyColumn as ColumnDef<TranslationRow, unknown>);
-
-    languages.forEach(lang => {
-      const langColumn = columnHelper.accessor(
-        (row) => row.translations[lang.code]?.value ?? null,
-        {
-          id: lang.code,
-          header: () => (
-            <div className="text-center">
-              <div className="label-mono font-medium text-muted-foreground text-xs">{lang.code}</div>
-              {lang.name && <div className="text-xs font-normal text-muted mt-0.5">{lang.name}</div>}
-            </div>
-          ),
-          cell: info => {
-            const displayRowIndex = info.row.index;
-            const actualRowIndex = startIndex + displayRowIndex;
-            const langCode = lang.code;
-            const isEditing = editingCell?.row === actualRowIndex && editingCell?.col === langCode;
-            const value = info.getValue() as string | null;
-            const canEditThisColumn = allowCellEditing && editableLanguages.has(langCode);
-            const readOnlyByPermission = allowCellEditing && !editableLanguages.has(langCode);
-
-            if (!canEditThisColumn) {
-              const isMissing = !value;
-              return (
-                <div className="min-w-[180px] sm:min-w-[240px] max-w-[260px] sm:max-w-[400px]">
-                  <div
-                    title={readOnlyByPermission ? 'Not in your assigned languages' : undefined}
-                    className={`relative p-2 text-sm rounded-md min-h-[44px] ${
-                      isMissing ? 'bg-[hsl(var(--accent)/0.05)]' : ''
-                    }`}
-                  >
-                    {isMissing ? (
-                      <span className="inline-flex items-center rounded-full bg-[hsl(var(--accent)/0.1)] px-2 py-0.5 label-mono text-[0.625rem] text-[hsl(var(--accent))]">
-                        Missing
-                      </span>
-                    ) : (
-                      <div className="text-foreground flex-1">{value}</div>
-                    )}
-                    {readOnlyByPermission && (
-                      <span className="absolute bottom-2 right-2 text-[10px] uppercase tracking-wide text-muted">
-                        View only
-                      </span>
-                    )}
-                  </div>
-                </div>
-              );
-            }
-
-            return (
-              <div className="min-w-[180px] sm:min-w-[240px] max-w-[260px] sm:max-w-[400px]">
-                {isEditing ? (
-                  <CellEditor
-                    key={`${actualRowIndex}-${langCode}`}
-                    initialValue={value || ''}
-                    onCommit={(v) => handleSave(actualRowIndex, langCode, v)}
-                    onKeyDown={(e, v) => handleKeyDown(e, actualRowIndex, langCode, v)}
-                  />
-                ) : (
-                  <div
-                    onClick={() => {
-                      if (canEditThisColumn) {
-                        handleCellClick(actualRowIndex, langCode);
-                      }
-                    }}
-                    className={`relative p-2 text-sm cursor-pointer rounded-md transition-all duration-150 ease-out min-h-[44px] ${
-                      !value
-                        ? 'hover:bg-[hsl(var(--accent)/0.06)]'
-                        : 'hover:bg-surface-hover'
-                    }`}
-                  >
-                    {!value ? (
-                      <span className="inline-flex items-center rounded-full bg-[hsl(var(--accent)/0.1)] px-2 py-0.5 label-mono text-[0.625rem] text-[hsl(var(--accent))]">
-                        Missing
-                      </span>
-                    ) : (
-                      <div className="text-foreground flex-1">{value}</div>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          },
-        }
-      );
-      colDefs.push(langColumn as ColumnDef<TranslationRow, unknown>);
-    });
-
-    return colDefs;
-  }, [
-    allowCellEditing,
-    allowRowSelection,
-    columnHelper,
-    editingCell?.col,
-    editingCell?.row,
-    handleCellClick,
-    handleKeyDown,
-    handleSave,
-    editableLanguages,
-    languages,
-    onOpenAllLanguages,
-    paginatedData.length,
-    selectedRows,
-    startIndex,
-    tableData,
-    toggleAllRows,
-    toggleRowSelection,
-  ]);
-
+  // eslint-disable-next-line react-hooks/incompatible-library -- only affects the React Compiler, which is not enabled
   const table = useReactTable({
     data: paginatedData,
     columns,
+    getRowId: row => row.key_id,
     getCoreRowModel: getCoreRowModel(),
   });
+  const rows = table.getRowModel().rows;
 
-  function CellEditor({ initialValue, onCommit, onKeyDown }: { initialValue: string; onCommit: (v: string) => void; onKeyDown: (e: React.KeyboardEvent<HTMLTextAreaElement>, v: string) => void }) {
-    const [localValue, setLocalValue] = useState(initialValue);
+  // Large pages render only the rows near the viewport; smaller ones stay complete so browser find works.
+  const virtualized = rows.length > VIRTUALIZE_ABOVE_ROWS;
+  const bodyRef = useRef<HTMLTableSectionElement>(null);
+  const [bodyTop, setBodyTop] = useState(0);
+  // Anything above the grid that changes height moves the rows down the page.
+  useLayoutEffect(() => {
+    if (!virtualized) return;
+    const measure = () => {
+      if (bodyRef.current) setBodyTop(Math.round(bodyRef.current.getBoundingClientRect().top + window.scrollY));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(document.body);
+    return () => observer.disconnect();
+  }, [virtualized]);
+
+  const editingIndex = editingCell ? rows.findIndex(row => row.id === editingCell.keyId) : -1;
+  const virtualizer = useWindowVirtualizer<HTMLTableRowElement>({
+    enabled: virtualized,
+    count: rows.length,
+    estimateSize: () => ESTIMATED_ROW_HEIGHT,
+    getItemKey: index => rows[index].id,
+    overscan: 10,
+    scrollMargin: bodyTop,
+    // Keep the row being edited mounted when it scrolls away, or the text being typed would be lost.
+    rangeExtractor: range => {
+      const indexes = defaultRangeExtractor(range);
+      if (editingIndex === -1 || indexes.includes(editingIndex)) return indexes;
+      return [...indexes, editingIndex].sort((a, b) => a - b);
+    },
+  });
+
+  function renderRow(index: number) {
+    const row = rows[index].original;
     return (
-      <textarea
-        autoFocus
-        value={localValue}
-        onChange={e => setLocalValue(e.target.value)}
-        onBlur={() => onCommit(localValue)}
-        onKeyDown={e => onKeyDown(e, localValue)}
-        className="w-full p-2 text-sm bg-surface text-foreground border-2 border-[hsl(var(--accent))] rounded-md focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-[hsl(var(--accent))] resize-none"
-        rows={3}
+      <TranslationGridRow
+        key={row.key_id}
+        row={row}
+        index={index}
+        languages={languages}
+        isSelected={allowRowSelection && selectedKeyIds.has(row.key_id)}
+        editingLanguage={editingCell?.keyId === row.key_id ? editingCell.col : null}
+        allowRowSelection={allowRowSelection}
+        allowCellEditing={allowCellEditing}
+        allowAiActions={allowAiActions}
+        editableLanguages={editableLanguages}
+        measureRef={virtualized ? virtualizer.measureElement : undefined}
+        onToggleSelection={toggleRowSelection}
+        onEditCell={handleCellClick}
+        onCloseEditor={closeEditor}
+        onSaveCell={handleSave}
+        onOpenAi={openAiDialog}
+        onOpenAllLanguages={onOpenAllLanguages}
       />
     );
   }
 
+  function renderVirtualRows() {
+    const output: ReactNode[] = [];
+    const addSpacer = (key: string, height: number) => {
+      if (height > 0) output.push(<tr key={key} aria-hidden="true" style={{ height, border: 0 }} />);
+    };
+    let filledTo = bodyTop;
+    for (const item of virtualizer.getVirtualItems()) {
+      addSpacer(`before-${item.key}`, item.start - filledTo);
+      output.push(renderRow(item.index));
+      filledTo = item.end;
+    }
+    addSpacer('after', bodyTop + virtualizer.getTotalSize() - filledTo);
+    return output;
+  }
+
   const goToPage = (page: number) => {
     setCurrentPage(Math.max(1, Math.min(page, totalPages)));
+    setEditingCell(null);
   };
 
   const handleBulkDelete = () => {
@@ -396,15 +276,11 @@ export default function TranslationGrid({ data, languages, projectId, onOpenAllL
 
   async function confirmBulkDelete() {
     if (!allowRowSelection) return;
-    const keyIds = Array.from(selectedRows).map(idx => tableData[idx]?.key_id).filter(Boolean) as string[];
+    const keyIds = selectedRows.map(row => row.key_id);
     try {
       setSubmitting(true);
       await deleteTranslationKeys(keyIds);
-      // Optimistic local update
-      const newData = tableData.filter((_, idx) => !selectedRows.has(idx));
-      setTableData(newData);
-      setSelectedRows(new Set());
-      // Notify parent to refresh counts and filters
+      setSelectedKeyIds(new Set());
       onDeletedKeys?.(keyIds);
       setDeleteDialogOpen(false);
     } catch (e) {
@@ -418,12 +294,10 @@ export default function TranslationGrid({ data, languages, projectId, onOpenAllL
 
   const handleBulkExport = () => {
     if (!allowRowSelection) return;
-    const selectedData = Array.from(selectedRows).map(idx => tableData[idx]);
-
     // Create export object with all translations for selected keys
-    const exportData = selectedData.reduce((acc, row) => {
-      acc[row.key] = Object.keys(row.translations).reduce((langAcc, langCode) => {
-        langAcc[langCode] = row.translations[langCode].value || '';
+    const exportData = selectedRows.reduce((acc, row) => {
+      acc[row.key] = languages.reduce((langAcc, { code }) => {
+        langAcc[code] = row.translations[code]?.value || '';
         return langAcc;
       }, {} as Record<string, string>);
       return acc;
@@ -444,14 +318,14 @@ export default function TranslationGrid({ data, languages, projectId, onOpenAllL
   return (
     <div className="space-y-4">
       {/* Bulk Actions Toolbar */}
-      {allowRowSelection && selectedRows.size > 0 && (
+      {allowRowSelection && selectedRows.length > 0 && (
         <div className="bg-primary-soft border border-[hsl(var(--accent)/0.4)] rounded-lg px-4 sm:px-6 py-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
             <span className="text-sm font-medium text-foreground">
-              {selectedRows.size} row{selectedRows.size > 1 ? 's' : ''} selected
+              {selectedRows.length} row{selectedRows.length > 1 ? 's' : ''} selected
             </span>
             <button
-              onClick={() => setSelectedRows(new Set())}
+              onClick={() => setSelectedKeyIds(new Set())}
               className="text-sm text-muted hover:text-foreground transition-colors"
             >
               Clear selection
@@ -482,7 +356,12 @@ export default function TranslationGrid({ data, languages, projectId, onOpenAllL
 
       <div className="w-full overflow-hidden rounded-xl bg-surface-elevated shadow-card border border-border">
         <div className="overflow-x-auto">
-        <table className="w-full border-collapse">
+        <TooltipProvider>
+        <table
+          aria-rowcount={rows.length + 1}
+          className="w-full table-fixed border-collapse [--key-width:13rem] sm:[--key-width:17rem] [--language-width:13rem] sm:[--language-width:17rem]"
+          style={{ minWidth: `calc(4rem + var(--key-width) + ${languages.length} * var(--language-width))` }}
+        >
           <thead className="sticky top-0 z-20 bg-surface-elevated shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
             {table.getHeaderGroups().map(headerGroup => (
               <tr key={headerGroup.id} className="border-b border-border">
@@ -494,128 +373,54 @@ export default function TranslationGrid({ data, languages, projectId, onOpenAllL
                   return (
                     <th
                       key={header.id}
-                      className={`py-3 text-left text-xs font-medium text-muted label-mono whitespace-normal ${
+                      className={`py-3 px-3 sm:px-4 text-left text-xs font-medium text-muted label-mono whitespace-normal bg-surface-elevated ${
                         isCheckbox
-                          ? 'bg-surface-elevated md:sticky md:left-0 md:z-10 md:bg-surface-elevated px-3 sm:px-4 w-16'
+                          ? 'md:sticky md:left-0 md:z-10 w-16'
                           : isKeyColumn
-                            ? 'bg-surface-elevated md:sticky md:z-10 md:bg-surface-elevated px-3 sm:px-4'
-                            : 'px-3 sm:px-4 bg-surface-elevated'
+                            ? 'md:sticky md:z-10 w-[var(--key-width)]'
+                            : ''
                       }`}
                       style={leftValue ? { left: leftValue } : undefined}
                     >
-                      {flexRender(header.column.columnDef.header, header.getContext())}
+                      {isCheckbox ? (
+                        <input
+                          type="checkbox"
+                          checked={allPageRowsSelected}
+                          onChange={toggleAllRows}
+                          aria-label="Select all rows"
+                          className="w-4 h-4 text-primary border border-border rounded focus:ring-2 focus:ring-primary cursor-pointer bg-surface"
+                        />
+                      ) : (
+                        flexRender(header.column.columnDef.header, header.getContext())
+                      )}
                     </th>
                   );
                 })}
               </tr>
             ))}
           </thead>
-          <tbody className="bg-surface-elevated divide-y divide-border">
-            {table.getRowModel().rows.map((row, idx) => {
-              const actualRowIndex = startIndex + idx;
-              const isSelected = allowRowSelection && selectedRows.has(actualRowIndex);
-              return (
-                <tr
-                  key={row.id}
-                  data-selected={isSelected}
-                  className={`group transition-all duration-150 ease-out h-14 hover:bg-surface-hover/70 hover:shadow-sm ${
-                    isSelected ? 'bg-primary-soft border-l-4 border-l-[hsl(var(--accent))]' : ''
-                  }`}
-                >
-                  {row.getVisibleCells().map((cell) => {
-                    const columnId = cell.column.id;
-                    const isCheckbox = columnId === 'select';
-                    const isKeyColumn = columnId === 'key';
-                    const leftValue = isKeyColumn && allowRowSelection ? '4rem' : undefined;
-                    return (
-                      <td
-                        key={cell.id}
-                        className={`py-3 px-3 sm:px-4 text-sm whitespace-normal align-top text-foreground ${
-                          isCheckbox
-                            ? 'md:sticky md:left-0 md:z-10 bg-inherit w-16'
-                            : isKeyColumn
-                              ? 'md:sticky md:z-10 bg-inherit'
-                              : ''
-                        }`}
-                        style={leftValue ? { left: leftValue } : undefined}
-                      >
-                        {isKeyColumn ? (
-                          <div className="group/ky flex items-center justify-between gap-2 min-w-[140px] sm:min-w-[180px] max-w-[220px] sm:max-w-[240px]">
-                            <div className="font-[family-name:var(--font-mono)] text-foreground text-sm break-words">
-                              {row.getValue('key') as string}
-                            </div>
-                            {(canUseAiRow || onOpenAllLanguages) && (
-                              <div className="opacity-100 sm:opacity-0 sm:group-hover/ky:opacity-100 transition-opacity flex items-center gap-2">
-                                {canUseAiRow && (
-                                  <button
-                                    className="text-muted hover:text-[hsl(var(--accent))] transition-colors"
-                                    onClick={() => {
-                                      const langs = languages;
-                                      const defaultSrc = langs.find(l => l.code.toLowerCase() === 'en')?.code || (langs[0]?.code || 'en');
-                                      setAiSourceLang(defaultSrc);
-                                      const targets = new Set<string>();
-                                      langs.forEach(l => {
-                                        if (l.code === defaultSrc || !editableLanguages.has(l.code)) return;
-                                        const hasVal = tableData[actualRowIndex]?.translations[l.code]?.value;
-                                        if (!hasVal) targets.add(l.code);
-                                      });
-                                      setAiTargets(targets);
-                                      setAiPreview(null);
-                                      setAiDialog({ open: true, rowIndex: actualRowIndex });
-                                    }}
-                                    aria-label="AI translate this row"
-                                    title="AI translate this row"
-                                  >
-                                    <WandSparkles className="w-4 h-4" />
-                                  </button>
-                                )}
-                                {onOpenAllLanguages && (
-                                  <TooltipProvider>
-                                    <Tooltip>
-                                      <TooltipTrigger asChild>
-                                        <button
-                                          className="text-muted hover:text-foreground transition-colors"
-                                          onClick={() => onOpenAllLanguages(actualRowIndex)}
-                                          aria-label="Edit all languages for this key"
-                                        >
-                                          <Languages className="w-4 h-4" />
-                                        </button>
-                                      </TooltipTrigger>
-                                      <TooltipContent>Edit all languages</TooltipContent>
-                                    </Tooltip>
-                                  </TooltipProvider>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        ) : (
-                          flexRender(cell.column.columnDef.cell, cell.getContext())
-                        )}
-                      </td>
-                    );
-                  })}
-                </tr>
-              );
-            })}
+          <tbody ref={bodyRef} className="bg-surface-elevated divide-y divide-border">
+            {virtualized ? renderVirtualRows() : rows.map((_, index) => renderRow(index))}
           </tbody>
         </table>
+        </TooltipProvider>
       </div>
-      {tableData.length === 0 && (
+      {data.length === 0 && (
         <div className="text-center py-16 text-muted">
           <div className="font-display text-xl mb-2">No translation keys found</div>
           <div className="text-sm">Add your first key to get started.</div>
         </div>
       )}
 
-      {tableData.length > 0 && (
+      {data.length > 0 && (
         <div className="border-t border-border px-4 sm:px-6 py-4 bg-surface">
           <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
             <div className="text-sm text-muted text-center md:text-left">
               <span className="font-medium text-foreground">{startIndex + 1}</span>
               <span className="mx-1 text-muted">-</span>
-              <span className="font-medium text-foreground">{Math.min(endIndex, tableData.length)}</span>
+              <span className="font-medium text-foreground">{Math.min(endIndex, data.length)}</span>
               <span className="mx-1 text-muted">of</span>
-              <span className="font-medium text-foreground">{tableData.length}</span>
+              <span className="font-medium text-foreground">{data.length}</span>
             </div>
 
             <div className="flex flex-col sm:flex-row items-stretch gap-3 w-full md:w-auto">
@@ -711,7 +516,7 @@ export default function TranslationGrid({ data, languages, projectId, onOpenAllL
             <DialogHeader>
               <DialogTitle>Delete selected keys</DialogTitle>
               <DialogDescription>
-                This will permanently delete {selectedRows.size} key{selectedRows.size === 1 ? '' : 's'} and their translations. This action cannot be undone.
+                This will permanently delete {selectedRows.length} key{selectedRows.length === 1 ? '' : 's'} and their translations. This action cannot be undone.
               </DialogDescription>
             </DialogHeader>
             <div className="flex justify-end gap-2">
@@ -732,7 +537,7 @@ export default function TranslationGrid({ data, languages, projectId, onOpenAllL
           <DialogTitle>AI translate this key</DialogTitle>
           <DialogDescription>Generate suggestions for the selected row only. Source text is sent to the configured AI provider.</DialogDescription>
         </DialogHeader>
-        {aiDialog.rowIndex != null && (
+        {aiRow && (
           <div className="space-y-3">
             <div className="grid grid-cols-2 gap-3">
               <div>
@@ -776,11 +581,10 @@ export default function TranslationGrid({ data, languages, projectId, onOpenAllL
 
           {!aiPreview ? (
             <div className="flex justify-end gap-2 pt-1">
-              <Button variant="outline" onClick={() => setAiDialog({ open: false, rowIndex: null })} disabled={aiBusy}>Cancel</Button>
+              <Button variant="outline" onClick={() => setAiDialog({ open: false, keyId: null })} disabled={aiBusy}>Cancel</Button>
               <Button
                 onClick={async () => {
-                  const idx = aiDialog.rowIndex!;
-                  const row = tableData[idx];
+                  const row = aiRow;
                   const targets = Array.from(aiTargets);
                   if (targets.length === 0) {
                     toast({ title: 'Select targets', description: 'Choose at least one target language.', variant: 'error' });
@@ -863,42 +667,26 @@ export default function TranslationGrid({ data, languages, projectId, onOpenAllL
                 <Button variant="outline" onClick={() => setAiPreview(null)} disabled={aiBusy}>Back</Button>
                 <Button
                   onClick={async () => {
-                    if (!aiPreview || aiDialog.rowIndex == null) return;
+                    if (!aiPreview) return;
                     try {
                       setSubmitting(true);
-                      const idx = aiDialog.rowIndex;
-                      // Reuse bulk upsert via fetch to app layer
-                      // Directly call update/create to minimize changes:
-                      const newData = [...tableData];
-                      const row = newData[idx];
-
-                      for (const [lang, val] of Object.entries(aiPreview)) {
+                      const row = aiRow;
+                      for (const [lang, value] of Object.entries(aiPreview)) {
                         const target = row.translations[lang];
                         if (!target) continue;
-
-                        if (target.translation_id) {
-                          const updatedId = await updateTranslation({
-                            projectId,
-                            keyId: row.key_id,
-                            projectLanguageId: target.language_id,
-                            languageCode: lang.toLowerCase(),
-                            translationId: target.translation_id,
-                            value: val,
-                          });
-                          row.translations[lang] = { ...target, translation_id: updatedId, value: val };
-                        } else {
-                          const newId = await createTranslation({
-                            projectId,
-                            keyId: row.key_id,
-                            projectLanguageId: target.language_id,
-                            languageCode: lang.toLowerCase(),
-                            value: val,
-                          });
-                          row.translations[lang] = { ...target, translation_id: newId, value: val };
-                        }
+                        const args = {
+                          projectId,
+                          keyId: row.key_id,
+                          projectLanguageId: target.language_id,
+                          languageCode: lang.toLowerCase(),
+                          value,
+                        };
+                        const translationId = target.translation_id
+                          ? await updateTranslation({ ...args, translationId: target.translation_id })
+                          : await createTranslation(args);
+                        onTranslationSaved(row.key_id, lang, { translation_id: translationId, value });
                       }
-                      setTableData(newData);
-                      setAiDialog({ open: false, rowIndex: null });
+                      setAiDialog({ open: false, keyId: null });
                       setAiPreview(null);
                       toast({ title: 'Applied', description: 'AI suggestions applied to this row.', variant: 'success' });
                     } catch (e) {
@@ -923,3 +711,5 @@ export default function TranslationGrid({ data, languages, projectId, onOpenAllL
     </div>
   );
 }
+
+export default memo(TranslationGrid);
