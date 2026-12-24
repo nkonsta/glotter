@@ -65,7 +65,7 @@ async function fetchProjectData(projectId: string): Promise<{ languages: Languag
     getProjectMembership(projectId)
   ]);
   return {
-    languages: langs.map(l => ({ code: l.language_code, name: l.language_name })),
+    languages: langs.map(l => ({ id: l.id, code: l.language_code, name: l.language_name })),
     membership,
   };
 }
@@ -84,6 +84,7 @@ interface Project {
 }
 
 interface Language {
+  id: string;
   code: string;
   name: string | null;
 }
@@ -413,14 +414,20 @@ function Dashboard({ user }: { user: User }) {
     if (languages.length === 0) return;
     if (visibleLanguages.size === 0) return;
     let isMounted = true;
+    const controller = new AbortController();
 
     const loadTranslations = async () => {
       try {
         setLoading(true);
         setLoadingCount(0);
-        const codes = Array.from(visibleLanguages);
-        const trans = await getTranslationsGrid(selectedProject, codes, (loaded) => {
-          if (isMounted) setLoadingCount(loaded);
+        const gridLangs = languages
+          .filter(lang => visibleLanguages.has(lang.code))
+          .map(lang => ({ id: lang.id, language_code: lang.code }));
+        const trans = await getTranslationsGrid(selectedProject, gridLangs, {
+          signal: controller.signal,
+          onProgress: (loaded) => {
+            if (isMounted) setLoadingCount(loaded);
+          },
         });
         if (!isMounted) return;
         setTranslations(trans);
@@ -438,6 +445,7 @@ function Dashboard({ user }: { user: User }) {
     void loadTranslations();
     return () => {
       isMounted = false;
+      controller.abort();
       setLoadingCount(null);
     };
   }, [selectedProject, hasProjectData, languages, visibleLanguages]);
@@ -525,9 +533,11 @@ function Dashboard({ user }: { user: User }) {
   async function chooseExportFallback(langCode: string) {
     setExportFallbackLang(langCode);
     if (langCode === FALLBACK_NONE || !selectedProject || hasLanguageColumn(translations, langCode)) return;
+    const language = languages.find(lang => lang.code === langCode);
+    if (!language) return;
     const projectId = selectedProject;
     try {
-      const rows = await getTranslationsGrid(projectId, [langCode]);
+      const rows = await getTranslationsGrid(projectId, [{ id: language.id, language_code: langCode }]);
       setFetchedFallbackMissing({ projectId, langCode, count: countMissingValues(rows, langCode) });
     } catch (err) {
       console.error(err);

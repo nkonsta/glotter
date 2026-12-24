@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { authenticateApiCaller, errorResponse, isValidProjectId, resolveProjectAccess } from '@/lib/apiAuth';
 import { ExportFormat, NestedKeyCollisionError, serializeLanguageJson } from '@/lib/importExport';
 import { getSupabaseAdminClient } from '@/lib/serverSupabase';
-import { fetchTranslationsGrid } from '@/lib/translationGrid';
+import { fetchTranslationsGrid, type GridLanguage } from '@/lib/translationGrid';
 
 type ExportType = 'json' | 'zip';
 
@@ -61,7 +61,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ projectI
 
   const { data: languageRows, error: languagesError } = await supabase
     .from('project_languages')
-    .select('language_code')
+    .select('id, language_code')
     .eq('project_id', projectId)
     .eq('is_active', true)
     .order('language_code');
@@ -70,9 +70,11 @@ export async function GET(req: Request, { params }: { params: Promise<{ projectI
     return errorResponse('Failed to load project languages.', 500);
   }
 
-  const activeLanguages = ((languageRows ?? []) as Array<{ language_code: string }>).map((row) =>
-    row.language_code.toLowerCase()
-  );
+  const activeLanguageRows = ((languageRows ?? []) as GridLanguage[]).map((row) => ({
+    id: row.id,
+    language_code: row.language_code.toLowerCase(),
+  }));
+  const activeLanguages = activeLanguageRows.map((row) => row.language_code);
   const activeSet = new Set(activeLanguages);
   const canView = (code: string) => access.viewLanguages === null || access.viewLanguages.has(code);
 
@@ -100,9 +102,10 @@ export async function GET(req: Request, { params }: { params: Promise<{ projectI
 
   let files: Array<[string, string]>;
   try {
-    const fetchCodes = Array.from(new Set([...exportLanguages, ...(fallbackLanguage ? [fallbackLanguage] : [])]));
+    const fetchCodes = new Set([...exportLanguages, ...(fallbackLanguage ? [fallbackLanguage] : [])]);
+    const fetchLanguages = activeLanguageRows.filter((row) => fetchCodes.has(row.language_code));
     // Service-role reads bypass per-row RLS, so larger pages reduce round-trips while still capping payload size.
-    const rows = await fetchTranslationsGrid(supabase, projectId, fetchCodes, undefined, {
+    const rows = await fetchTranslationsGrid(supabase, projectId, fetchLanguages, {
       targetTranslationsPerPage: 10000,
     });
     files = exportLanguages.map((code) => [code, serializeLanguageJson(rows, code, format, fallbackLanguage)]);
