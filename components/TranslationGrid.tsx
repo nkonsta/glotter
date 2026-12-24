@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import type { KeyboardEvent } from 'react';
 import {
   useReactTable,
@@ -36,15 +36,59 @@ interface TranslationGridProps {
   allowAiActions: boolean;
 }
 
-function CellEditor({ initialValue, onCommit, onKeyDown }: { initialValue: string; onCommit: (v: string) => void; onKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>, v: string) => void }) {
+/** How long an unchanged editor stays open after losing focus. */
+const UNCHANGED_CLOSE_DELAY_MS = 200;
+
+interface CellEditorProps {
+  initialValue: string;
+  /** Resolves to false if the save failed and the editor should stay open. */
+  onSave: (value: string) => Promise<boolean>;
+  onClose: () => void;
+}
+
+function CellEditor({ initialValue, onSave, onClose }: CellEditorProps) {
   const [localValue, setLocalValue] = useState(initialValue);
+  // Read-only while saving, so the text cannot drift from what is being saved.
+  const [saving, setSaving] = useState(false);
+  const closeTimer = useRef<number | undefined>(undefined);
+
+  useEffect(() => () => window.clearTimeout(closeTimer.current), []);
+
+  const save = async () => {
+    if (saving) return;
+    setSaving(true);
+    if (!(await onSave(localValue))) setSaving(false);
+  };
+
+  const handleBlur = () => {
+    if (localValue !== initialValue) {
+      void save();
+      return;
+    }
+    // Closing shrinks the row. Wait, so a click on a cell below lands before that cell moves.
+    closeTimer.current = window.setTimeout(onClose, UNCHANGED_CLOSE_DELAY_MS);
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      if (localValue === initialValue) onClose();
+      else void save();
+    } else if (e.key === 'Escape') {
+      onClose();
+    }
+  };
+
   return (
     <textarea
       autoFocus
+      readOnly={saving}
+      aria-busy={saving}
       value={localValue}
       onChange={e => setLocalValue(e.target.value)}
-      onBlur={() => onCommit(localValue)}
-      onKeyDown={e => onKeyDown(e, localValue)}
+      onFocus={() => window.clearTimeout(closeTimer.current)}
+      onBlur={handleBlur}
+      onKeyDown={handleKeyDown}
       className="w-full p-2 text-sm bg-surface text-foreground border-2 border-[hsl(var(--accent))] rounded-md focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-[hsl(var(--accent))] resize-none"
       rows={3}
     />
@@ -134,8 +178,13 @@ export default function TranslationGrid({ data, viewKey, languages, projectId, o
     setEditingCell({ keyId, col: langCode });
   }, [allowCellEditing, editableLanguages]);
 
-  const handleSave = useCallback(async (row: TranslationRow, langCode: string, newValue: string) => {
-    if (!allowCellEditing || !editableLanguages.has(langCode)) return;
+  // Leaves the cell alone if the user has already moved on to another one.
+  const closeEditor = useCallback((keyId: string, langCode: string) => {
+    setEditingCell(current => (current?.keyId === keyId && current.col === langCode ? null : current));
+  }, []);
+
+  const handleSave = useCallback(async (row: TranslationRow, langCode: string, newValue: string): Promise<boolean> => {
+    if (!allowCellEditing || !editableLanguages.has(langCode)) return false;
     const translation = row.translations[langCode];
     const args = {
       projectId,
@@ -151,8 +200,8 @@ export default function TranslationGrid({ data, viewKey, languages, projectId, o
         : await createTranslation(args);
 
       onTranslationSaved(row.key_id, langCode, { translation_id: translationId, value: newValue });
-      // The user may already be editing another cell by the time the save returns.
-      setEditingCell(current => (current?.keyId === row.key_id && current.col === langCode ? null : current));
+      closeEditor(row.key_id, langCode);
+      return true;
     } catch (error) {
       const description = error instanceof Error
         ? error.message
@@ -165,17 +214,9 @@ export default function TranslationGrid({ data, viewKey, languages, projectId, o
         description: description && description !== '{}' ? description : 'Failed to save translation. Please try again.',
         variant: 'error',
       });
+      return false;
     }
-  }, [allowCellEditing, editableLanguages, onTranslationSaved, projectId, toast]);
-
-  const handleKeyDown = useCallback((e: KeyboardEvent<HTMLTextAreaElement>, row: TranslationRow, langCode: string, currentValue: string) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      handleSave(row, langCode, currentValue);
-    } else if (e.key === 'Escape') {
-      setEditingCell(null);
-    }
-  }, [handleSave]);
+  }, [allowCellEditing, closeEditor, editableLanguages, onTranslationSaved, projectId, toast]);
 
   const columnHelper = createColumnHelper<TranslationRow>();
 
@@ -300,8 +341,8 @@ export default function TranslationGrid({ data, viewKey, languages, projectId, o
                   <CellEditor
                     key={`${row.key_id}-${langCode}`}
                     initialValue={value || ''}
-                    onCommit={(v) => handleSave(row, langCode, v)}
-                    onKeyDown={(e, v) => handleKeyDown(e, row, langCode, v)}
+                    onSave={(v) => handleSave(row, langCode, v)}
+                    onClose={() => closeEditor(row.key_id, langCode)}
                   />
                 ) : (
                   <div
@@ -341,7 +382,7 @@ export default function TranslationGrid({ data, viewKey, languages, projectId, o
     editingCell?.col,
     editingCell?.keyId,
     handleCellClick,
-    handleKeyDown,
+    closeEditor,
     handleSave,
     editableLanguages,
     languages,

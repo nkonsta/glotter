@@ -102,7 +102,7 @@ See README.md lines 116-159 for full schema SQL.
 
 1. User clicks a cell → Component enters edit mode with current value
 2. User types changes in textarea
-3. User presses Enter → `handleSave()` is called
+3. User presses Enter or leaves the cell → `handleSave()` is called; an unchanged value closes the editor without saving
 4. Check if translation exists:
    - If `translation_id` exists → call `updateTranslation()`
    - If no `translation_id` → call `createTranslation()`
