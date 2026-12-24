@@ -83,23 +83,41 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'projectId, keyId, and projectLanguageId must be non-empty.' }, { status: 400 });
   }
 
-  const { data: adminMatch, error: adminError } = await supabaseAdmin
-    .from('platform_admins')
-    .select('user_id')
-    .eq('user_id', authUser.user.id)
-    .maybeSingle();
+  // Independent lookups, so run them together; the checks below still apply in order.
+  const [
+    { data: adminMatch, error: adminError },
+    { data: languageRecord, error: languageError },
+    { data: keyRecord, error: keyError },
+    { data: membership, error: membershipError },
+  ] = await Promise.all([
+    supabaseAdmin
+      .from('platform_admins')
+      .select('user_id')
+      .eq('user_id', authUser.user.id)
+      .maybeSingle(),
+    supabaseAdmin
+      .from('project_languages')
+      .select('project_id, language_code')
+      .eq('id', projectLanguageId)
+      .maybeSingle(),
+    supabaseAdmin
+      .from('translation_keys')
+      .select('project_id')
+      .eq('id', keyId)
+      .maybeSingle(),
+    supabaseAdmin
+      .from('project_members')
+      .select('role, edit_languages')
+      .eq('project_id', projectId)
+      .eq('user_id', authUser.user.id)
+      .maybeSingle(),
+  ]);
 
   if (adminError) {
     return NextResponse.json({ error: 'Failed to verify admin access.' }, { status: 500 });
   }
 
   const isPlatformAdmin = Boolean(adminMatch);
-
-  const { data: languageRecord, error: languageError } = await supabaseAdmin
-    .from('project_languages')
-    .select('project_id, language_code')
-    .eq('id', projectLanguageId)
-    .maybeSingle();
 
   if (languageError) {
     return NextResponse.json({ error: 'Failed to verify target language.' }, { status: 500 });
@@ -119,12 +137,6 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'Language mismatch for translation request.' }, { status: 400 });
   }
 
-  const { data: keyRecord, error: keyError } = await supabaseAdmin
-    .from('translation_keys')
-    .select('project_id')
-    .eq('id', keyId)
-    .maybeSingle();
-
   if (keyError) {
     return NextResponse.json({ error: 'Failed to verify translation key.' }, { status: 500 });
   }
@@ -134,13 +146,6 @@ export async function POST(req: Request) {
   }
 
   if (!isPlatformAdmin) {
-    const { data: membership, error: membershipError } = await supabaseAdmin
-      .from('project_members')
-      .select('role, edit_languages')
-      .eq('project_id', projectId)
-      .eq('user_id', authUser.user.id)
-      .maybeSingle();
-
     if (membershipError) {
       return NextResponse.json({ error: 'Failed to verify project membership.' }, { status: 500 });
     }

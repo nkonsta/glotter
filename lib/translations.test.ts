@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { getSession } = vi.hoisted(() => ({
+const { getSession, from } = vi.hoisted(() => ({
   getSession: vi.fn(),
+  from: vi.fn(),
 }));
-vi.mock('./supabase', () => ({ supabase: { auth: { getSession } } }));
+vi.mock('./supabase', () => ({ supabase: { auth: { getSession }, from } }));
 
-import { ExportRequestError, exportProjectTranslations } from './translations';
+import { deleteMissingTranslations, ExportRequestError, exportProjectTranslations } from './translations';
 
 describe('exportProjectTranslations', () => {
   const originalFetch = globalThis.fetch;
@@ -96,5 +97,51 @@ describe('exportProjectTranslations', () => {
         type: 'json',
       })
     ).rejects.toThrow('Not authenticated. Please sign in again.');
+  });
+});
+
+describe('deleteMissingTranslations', () => {
+  function setup(keyCount: number, deleteError: Error | null = null) {
+    const keys = Array.from({ length: keyCount }, (_, index) => ({ id: `id-${index}`, key: `key-${index}` }));
+    const deleted: string[][] = [];
+    from.mockImplementation((table: string) => {
+      const chain = {
+        select: () => chain,
+        delete: () => chain,
+        eq: () => chain,
+        order: () => chain,
+        single: async () => ({ data: { id: 'language-fr' }, error: null }),
+        range: async (start: number, end: number) => ({ data: keys.slice(start, end + 1), error: null }),
+        in: async (_column: string, ids: string[]) => {
+          expect(table).toBe('translations');
+          deleted.push(ids);
+          return { error: deleteError };
+        },
+      };
+      return chain;
+    });
+    return deleted;
+  }
+
+  it('deletes everything except the kept keys in batches that fit in a URL', async () => {
+    const deleted = setup(1250);
+    await expect(deleteMissingTranslations('project-1', 'fr', ['key-0', 'key-1249'])).resolves.toBe(1248);
+
+    const ids = deleted.flat();
+    expect(new Set(ids).size).toBe(1248);
+    expect(ids).not.toContain('id-0');
+    expect(ids).not.toContain('id-1249');
+    expect(Math.max(...deleted.map((batch) => batch.length))).toBe(100);
+  });
+
+  it('makes no delete request when every key is kept', async () => {
+    const deleted = setup(1);
+    await expect(deleteMissingTranslations('project-1', 'fr', ['key-0'])).resolves.toBe(0);
+    expect(deleted).toEqual([]);
+  });
+
+  it('reports a failed delete', async () => {
+    setup(10, new Error('boom'));
+    await expect(deleteMissingTranslations('project-1', 'fr', [])).rejects.toThrow('boom');
   });
 });
