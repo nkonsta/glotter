@@ -20,7 +20,7 @@ export function SidePanel({ open, onOpenChange, title, description, children, wi
         <Dialog.Overlay className="fixed inset-0 z-40 bg-black/40 backdrop-blur-sm data-[state=open]:animate-in data-[state=open]:fade-in-0" />
         <Dialog.Content
           className={cn(
-            'fixed right-0 top-0 z-50 h-full w-full sm:w-[480px] bg-surface-elevated border-l border-border shadow-card focus:outline-none',
+            'fixed right-0 top-0 z-50 flex h-full flex-col w-full sm:w-[480px] bg-surface-elevated border-l border-border shadow-card focus:outline-none',
             widthClassName
           )}
         >
@@ -34,7 +34,7 @@ export function SidePanel({ open, onOpenChange, title, description, children, wi
               </Dialog.Description>
             )}
           </div>
-          <div className="p-4 h-[calc(100%-64px)] overflow-auto">
+          <div className="min-h-0 flex-1 overflow-auto p-4">
             {children}
           </div>
         </Dialog.Content>

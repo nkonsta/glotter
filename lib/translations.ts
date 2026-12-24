@@ -1,4 +1,4 @@
-import { supabase, TranslationRow, Project, ProjectLanguage } from './supabase';
+import { supabase, Translation, TranslationRow, Project, ProjectLanguage } from './supabase';
 import { fetchTranslationsGrid, type FetchTranslationsGridOptions, type GridLanguage } from './translationGrid';
 import type { ExportFormat } from './importExport';
 import { chunkArray, mapWithConcurrency } from './batch';
@@ -151,6 +151,21 @@ export async function updateTranslation(args: SaveTranslationArgs & { translatio
  */
 export async function createTranslation(args: SaveTranslationArgs): Promise<string> {
   return callTranslationSave(args);
+}
+
+export type KeyTranslation = Pick<Translation, 'id' | 'project_language_id' | 'value'>;
+
+/**
+ * Get the saved translations of one key, in every language the user can view
+ */
+export async function getKeyTranslations(keyId: string): Promise<KeyTranslation[]> {
+  const { data, error } = await supabase
+    .from('translations')
+    .select('id, project_language_id, value')
+    .eq('key_id', keyId);
+
+  if (error) throw error;
+  return data ?? [];
 }
 
 /**

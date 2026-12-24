@@ -69,6 +69,7 @@ The core of the app is a grid where:
 - `app/page.tsx` - Main application page with project selector, search/filter UI, and state management
 - `components/TranslationGrid.tsx` - Interactive grid: editing and selection state, pagination, virtual scrolling, bulk and AI dialogs
 - `components/TranslationGridRow.tsx` - One memoized row with its cells and inline editor
+- `components/AllLanguagesPanel.tsx` - Side panel that edits one key in every language, read from the database
 
 ### Database Schema
 
