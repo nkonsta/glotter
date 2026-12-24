@@ -129,48 +129,61 @@ export function chunkArray<T>(items: T[], size: number): T[][] {
 
 export type SingleLanguageImport = Record<string, unknown>;
 
-export type ImportPreview = {
-  totalKeys: number;
+export interface ImportPlan {
+  /** Entries to write, in file order. */
+  entries: Array<{ key: string; value: string | null }>;
   addCount: number;
   updateCount: number;
   unchangedCount: number;
-  conflictKeys: string[]; // reserved for future, if needed
-};
+}
 
-export function computePreview(
-  current: Record<string, string | null>,
-  incoming: Record<string, unknown>,
+/**
+ * Decide what an import writes. `current` must come from the database, not from
+ * the loaded grid: a language that is not loaded, or a value someone else just
+ * added, would look missing and be overwritten. Keys absent from `current` are new.
+ */
+export function planImport(
+  payload: Record<string, string | null>,
+  current: ReadonlyMap<string, string | null>,
   mode: ImportMode
-): ImportPreview {
-  const incomingFlat = flattenJson(incoming);
-  let addCount = 0;
-  let updateCount = 0;
-  let unchangedCount = 0;
-  for (const [key, raw] of Object.entries(incomingFlat)) {
-    const next = normalizeLeafValue(raw);
-    const prev = current[key] ?? null;
-    if (prev == null) {
-      addCount += 1;
-      continue;
+): ImportPlan {
+  const plan: ImportPlan = { entries: [], addCount: 0, updateCount: 0, unchangedCount: 0 };
+  for (const [key, value] of Object.entries(payload)) {
+    const existing = current.get(key);
+    const differs = existing !== value;
+    if (mode === 'overwrite' || (mode === 'merge' ? differs : existing == null)) {
+      plan.entries.push({ key, value });
     }
-    if (mode === 'add-only') {
-      // existing values won't be updated
-      unchangedCount += 1;
-    } else if (mode === 'merge') {
-      if (prev !== next) updateCount += 1;
-      else unchangedCount += 1;
-    } else if (mode === 'overwrite') {
-      if (prev !== next) updateCount += 1;
-      else unchangedCount += 1;
-    }
+    if (existing == null) plan.addCount += 1;
+    else if (differs && mode !== 'add-only') plan.updateCount += 1;
+    else plan.unchangedCount += 1;
   }
-  return {
-    totalKeys: Object.keys(incomingFlat).length,
-    addCount,
-    updateCount,
-    unchangedCount,
-    conflictKeys: [],
-  };
+  return plan;
+}
+
+function isImportArrayRecord(value: unknown): value is { key: string; lang?: unknown; value?: unknown } {
+  return typeof value === 'object' && value !== null && typeof (value as { key?: unknown }).key === 'string';
+}
+
+/** Read one language from an import file: nested or flat `{key: value}`, or `[{key, lang, value}]`. */
+export function parseImportFile(json: unknown, langCode: string): Record<string, string | null> {
+  let source: Record<string, unknown> = {};
+  if (Array.isArray(json)) {
+    for (const record of json) {
+      if (!isImportArrayRecord(record)) continue;
+      if (record.lang != null && String(record.lang).toLowerCase() !== langCode.toLowerCase()) continue;
+      source[record.key] = record.value;
+    }
+  } else if (json && typeof json === 'object') {
+    source = json as Record<string, unknown>;
+  }
+
+  const values = toKeyToValueMap(source);
+  delete values['']; // the save route ignores entries without a key
+  for (const [key, value] of Object.entries(values)) {
+    if (value !== null) values[key] = decodeUnicodeEscapes(value);
+  }
+  return values;
 }
 
 export function toKeyToValueMap(input: Record<string, unknown>): Record<string, string | null> {

@@ -24,7 +24,8 @@ import {
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/Dialog';
 import { ThemeToggle } from '@/components/ThemeToggle';
 import { DropdownMenuCheckboxItem } from '@/components/ui/DropdownMenu';
-import { ImportMode, ExportFormat, toKeyToValueMap, decodeUnicodeEscapes } from '@/lib/importExport';
+import { ImportMode, ExportFormat, parseImportFile, planImport } from '@/lib/importExport';
+import { selectMissingSuggestions } from '@/lib/ai/missing';
 import { cn } from '@/lib/cn';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
@@ -47,6 +48,7 @@ import {
 
 const FALLBACK_NONE = '__none__';
 const NO_KEY_IDS: ReadonlySet<string> = new Set();
+const NO_VALUES: ReadonlyMap<string, string | null> = new Map();
 const VISIBLE_KEY_PREFIX = 'glotter-visible-langs-';
 
 function readSavedVisibleLanguages(projectId: string): string[] {
@@ -91,16 +93,6 @@ interface Language {
   id: string;
   code: string;
   name: string | null;
-}
-
-interface ImportArrayRecord {
-  key: string;
-  lang?: unknown;
-  value?: unknown;
-}
-
-function isImportArrayRecord(value: unknown): value is ImportArrayRecord {
-  return typeof value === 'object' && value !== null && typeof (value as { key?: unknown }).key === 'string';
 }
 
 export default function Home() {
@@ -170,8 +162,14 @@ function Dashboard({ user }: { user: User }) {
   const [importMode, setImportMode] = useState<ImportMode>('merge');
   const [deleteMissing, setDeleteMissing] = useState(false);
   const [importBusy, setImportBusy] = useState(false);
-  const [importPreview, setImportPreview] = useState<{ add: number; update: number; unchanged: number; total: number } | null>(null);
-  const [importPayload, setImportPayload] = useState<Record<string, string | null> | null>(null);
+  const [importJson, setImportJson] = useState<unknown>(null);
+  // Derived, so changing the target language reads that language from the file again.
+  const importPayload = useMemo(
+    () => (importJson === null ? null : parseImportFile(importJson, importTargetLang)),
+    [importJson, importTargetLang]
+  );
+  // Values in the database for the preview, tied to the payload they were read for; null if reading failed.
+  const [importCurrent, setImportCurrent] = useState<{ payload: object; values: ReadonlyMap<string, string | null> | null } | null>(null);
   const [importFileName, setImportFileName] = useState<string>('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [clearBeforeImport, setClearBeforeImport] = useState(false);
@@ -192,6 +190,8 @@ function Dashboard({ user }: { user: User }) {
   const [aiBusy, setAiBusy] = useState(false);
   const [aiGlossaryCsv, setAiGlossaryCsv] = useState('');
   const [aiPreview, setAiPreview] = useState<Record<string, AiSuggestedTranslation[]> | null>(null);
+  // Rows the preview was generated from, read from the database.
+  const [aiRows, setAiRows] = useState<TranslationRow[]>([]);
   // Bulk AI chunking state
   const [aiChunking, setAiChunking] = useState<{ running: boolean; processed: number; total: number } | null>(null);
   const aiCancelRef = useRef<{ cancelled: boolean; controller: AbortController | null }>({ cancelled: false, controller: null });
@@ -516,12 +516,47 @@ function Dashboard({ user }: { user: User }) {
 
   function resetImportFileState() {
     setImportFileName('');
-    setImportPreview(null);
-    setImportPayload(null);
+    setImportJson(null);
+    setImportCurrent(null);
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
   }
+
+  // Bulk writes decide what is missing from the database. The loaded grid may lack a
+  // language or be out of date, which would make existing values look missing.
+  const fetchCurrentRows = useCallback(async (projectId: string, codes: string[], signal?: AbortSignal) => {
+    // Languages are read again too: one that was removed and re-added has a new id.
+    const projectLanguages = await getProjectLanguages(projectId);
+    const columns = Array.from(new Set(codes)).map(code => {
+      const language = projectLanguages.find(lang => lang.language_code === code);
+      if (!language) throw new Error(`Language ${code} is not part of this project.`);
+      return language;
+    });
+    return getTranslationsGrid(projectId, columns, { signal });
+  }, []);
+
+  const fetchCurrentValues = useCallback(async (projectId: string, code: string, signal?: AbortSignal) => {
+    const rows = await fetchCurrentRows(projectId, [code], signal);
+    return new Map(rows.map(row => [row.key, row.translations[code].value]));
+  }, [fetchCurrentRows]);
+
+  useEffect(() => {
+    if (!isImportOpen || !importPayload || !selectedProject) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const loadCurrentValues = async () => {
+      let values: ReadonlyMap<string, string | null> | null = null;
+      try {
+        values = await fetchCurrentValues(selectedProject, importTargetLang, signal);
+      } catch (err) {
+        if (!signal.aborted) console.error(err);
+      }
+      if (!signal.aborted) setImportCurrent({ payload: importPayload, values });
+    };
+    void loadCurrentValues();
+    return () => controller.abort();
+  }, [fetchCurrentValues, importPayload, importTargetLang, isImportOpen, selectedProject]);
 
   // The grid is memoized, so the callbacks passed to it must be stable.
   const openAllLanguagesPanel = useCallback((keyId: string) => {
@@ -587,6 +622,8 @@ function Dashboard({ user }: { user: User }) {
     setAiGlossaryCsv('');
     setAiTargets(new Set());
     setAiChunking(null);
+    aiCancelRef.current.cancelled = true;
+    aiCancelRef.current.controller?.abort();
     aiCancelRef.current = { cancelled: false, controller: null };
     setIsImportOpen(false);
     resetImportFileState();
@@ -596,6 +633,13 @@ function Dashboard({ user }: { user: User }) {
   function updateLanguages(projectId: string, update: (current: Language[]) => Language[]) {
     if (selectedProjectRef.current === projectId) setLanguages(update);
   }
+
+  const importValues = clearBeforeImport
+    ? NO_VALUES
+    : importCurrent?.payload === importPayload ? importCurrent?.values : undefined;
+  const importPreview = isImportOpen && importPayload && importValues ? planImport(importPayload, importValues, importMode) : null;
+  // Applying a file without entries would only delete, when clearing or deleting missing keys is on.
+  const importIsEmpty = importPayload !== null && Object.keys(importPayload).length === 0;
 
   if (error) {
     return (
@@ -1198,6 +1242,7 @@ function Dashboard({ user }: { user: User }) {
                       setImportTargetLang(primaryLang);
                       setImportMode('merge');
                       setDeleteMissing(false);
+                      setClearBeforeImport(false);
                       setIsImportOpen(true);
                     }
                   } catch (e) {
@@ -1323,10 +1368,16 @@ function Dashboard({ user }: { user: User }) {
                       toast({ title: 'Select targets', description: 'Choose at least one target language.', variant: 'error' });
                       return;
                     }
+                    // Switching projects cancels this run and replaces the ref for the next one.
+                    const run = aiCancelRef.current;
                     try {
                       setAiBusy(true);
+                      run.cancelled = false;
                       // Collect entries with a source value and at least one selected target missing
-                      const adjusted = filteredTranslations
+                      const scope = new Set(filteredTranslations.map(row => row.key_id));
+                      const rows = (await fetchCurrentRows(selectedProject, [aiSourceLang, ...targets])).filter(row => scope.has(row.key_id));
+                      if (selectedProjectRef.current !== selectedProject) return;
+                      const adjusted = rows
                         .filter(row => {
                           const src = row.translations[aiSourceLang]?.value || '';
                           if (!src) return false;
@@ -1345,7 +1396,6 @@ function Dashboard({ user }: { user: User }) {
                       if (!accessToken) {
                         throw new Error('Not authenticated. Please sign in again.');
                       }
-                      aiCancelRef.current.cancelled = false;
                       setAiChunking({ running: true, processed: 0, total: adjusted.length });
                       const aggregate: Record<string, AiSuggestedTranslation[]> = {};
                       const glossary = aiGlossaryCsv
@@ -1356,16 +1406,16 @@ function Dashboard({ user }: { user: User }) {
                       let failureCount = 0;
                       let haltedError: AiTranslateApiError | null = null;
                       for (const chunk of entryChunks) {
-                        if (aiCancelRef.current.cancelled) break;
+                        if (run.cancelled) break;
                         for (const targetChunk of targetChunks) {
-                          if (aiCancelRef.current.cancelled) break;
+                          if (run.cancelled) break;
                           if (haltedError) {
                             appendAiRequestFailure(aggregate, chunk, targetChunk, haltedError);
                             failureCount += chunk.length * targetChunk.length;
                             continue;
                           }
                           const controller = new AbortController();
-                          aiCancelRef.current.controller = controller;
+                          run.controller = controller;
                           try {
                             const response = await requestAiTranslations({
                               projectId: selectedProject,
@@ -1388,7 +1438,7 @@ function Dashboard({ user }: { user: User }) {
                             }
                           } catch (error) {
                             if (controller.signal.aborted) {
-                              aiCancelRef.current.cancelled = true;
+                              run.cancelled = true;
                               break;
                             }
                             if (!(error instanceof AiTranslateApiError)) throw error;
@@ -1396,13 +1446,14 @@ function Dashboard({ user }: { user: User }) {
                             appendAiRequestFailure(aggregate, chunk, targetChunk, error);
                             failureCount += chunk.length * targetChunk.length;
                           } finally {
-                            aiCancelRef.current.controller = null;
+                            run.controller = null;
                           }
                         }
                         processed += chunk.length;
+                        if (selectedProjectRef.current !== selectedProject) return;
                         setAiChunking({ running: true, processed, total: adjusted.length });
                       }
-                      if (aiCancelRef.current.cancelled) {
+                      if (run.cancelled) {
                         toast({ title: 'Cancelled', description: 'Generation cancelled.', variant: 'info' });
                       } else if (failureCount > 0) {
                         toast({
@@ -1411,6 +1462,7 @@ function Dashboard({ user }: { user: User }) {
                           variant: 'error',
                         });
                       }
+                      setAiRows(rows);
                       setAiPreview(aggregate);
                       setAiChunking(null);
                     } catch (e) {
@@ -1439,7 +1491,7 @@ function Dashboard({ user }: { user: User }) {
                       </tr>
                     </thead>
                     <tbody>
-                      {filteredTranslations.map(row => {
+                      {aiRows.map(row => {
                         const source = row.translations[aiSourceLang]?.value || '';
                         const anyMissing = Object.keys(aiPreview!).some(lang => !(row.translations[lang]?.value));
                         if (!anyMissing) return null;
@@ -1477,18 +1529,8 @@ function Dashboard({ user }: { user: User }) {
                       if (!selectedProject || !aiPreview) return;
                       try {
                         setAiBusy(true);
-                        // Build entries from preview only for missing cells
-                        const entries: Array<{ key: string; langCode: string; value: string | null }> = [];
-                        filteredTranslations.forEach(row => {
-                          for (const [lang, items] of Object.entries(aiPreview)) {
-                            const already = row.translations[lang]?.value || '';
-                            if (already) continue;
-                            const found = items.find(i => i.key === row.key);
-                            if (found && !found.error && found.aiText) {
-                              entries.push({ key: row.key, langCode: lang, value: found.aiText });
-                            }
-                          }
-                        });
+                        const rows = await fetchCurrentRows(selectedProject, Object.keys(aiPreview));
+                        const entries = selectMissingSuggestions(rows, aiPreview);
                         if (entries.length === 0) {
                           toast({ title: 'Nothing to apply', description: 'No valid suggestions to write.', variant: 'info' });
                           return;
@@ -1570,6 +1612,7 @@ function Dashboard({ user }: { user: User }) {
                       setImportTargetLang(code.toLowerCase());
                       setImportMode('merge');
                       setDeleteMissing(false);
+                      setClearBeforeImport(false);
                       setIsImportOpen(true);
                     }
                   } catch (e) {
@@ -1978,42 +2021,9 @@ function Dashboard({ user }: { user: User }) {
                     const file = e.target.files?.[0];
                     if (!file) return;
                     setImportFileName(file.name);
+                    setImportJson(null); // an unreadable file must not leave the previous one ready to apply
                     try {
-                      const text = await file.text();
-                      const json = JSON.parse(text);
-                      // Support {key:value} (language-specific) and {key:{lang:value}} / [{key,lang,value}] later
-                      let map: Record<string, string | null> = {};
-                      if (json && typeof json === 'object' && !Array.isArray(json)) {
-                        // Flatten then decode \uXXXX in all string leaves (including nested)
-                        const flat = toKeyToValueMap(json as Record<string, unknown>);
-                        for (const k of Object.keys(flat)) {
-                          if (typeof flat[k] === 'string') flat[k] = decodeUnicodeEscapes(flat[k]!);
-                        }
-                        map = flat;
-                      } else if (Array.isArray(json)) {
-                        const tmp: Record<string, unknown> = {};
-                        const targetLangLower = importTargetLang.toLowerCase();
-                        json.forEach(rec => {
-                          if (!isImportArrayRecord(rec)) return;
-                          const langMatch = rec.lang == null || String(rec.lang).toLowerCase() === targetLangLower;
-                          if (!langMatch) return;
-                          const rawValue = rec.value;
-                          tmp[rec.key] = typeof rawValue === 'string' ? decodeUnicodeEscapes(rawValue) : rawValue;
-                        });
-                        map = toKeyToValueMap(tmp);
-                      }
-
-                      // Build current map for preview
-                      const current: Record<string, string | null> = {};
-                      translations.forEach(row => {
-                        current[row.key] = row.translations[importTargetLang]?.value ?? null;
-                      });
-
-                      const add = Object.keys(map).filter(k => current[k] == null).length;
-                      const update = Object.keys(map).filter(k => current[k] != null && current[k] !== map[k]).length;
-                      const unchanged = Object.keys(map).length - add - update;
-                      setImportPreview({ add, update, unchanged, total: Object.keys(map).length });
-                      setImportPayload(map);
+                      setImportJson(JSON.parse(await file.text()));
                     } catch (err) {
                       console.error(err);
                       toast({ title: 'Invalid JSON', description: 'Please upload a valid JSON file.', variant: 'error' });
@@ -2037,10 +2047,16 @@ function Dashboard({ user }: { user: User }) {
               Clear existing values for target language before import (keeps keys)
             </label>
 
-            {importPreview && (
+            {importPayload && (
               <div className="text-sm text-muted">
-                <div>Total: <span className="text-foreground font-medium">{importPreview.total}</span></div>
-                <div>Add: <span className="text-foreground font-medium">{importPreview.add}</span> · Update: <span className="text-foreground font-medium">{importPreview.update}</span> · Unchanged: <span className="text-foreground font-medium">{importPreview.unchanged}</span></div>
+                <div>Total: <span className="text-foreground font-medium">{Object.keys(importPayload).length}</span></div>
+                {importIsEmpty ? (
+                  <div>This file has no entries for {importTargetLang.toUpperCase()}.</div>
+                ) : importPreview ? (
+                  <div>Add: <span className="text-foreground font-medium">{importPreview.addCount}</span> · Update: <span className="text-foreground font-medium">{importPreview.updateCount}</span> · Unchanged: <span className="text-foreground font-medium">{importPreview.unchangedCount}</span></div>
+                ) : (
+                  <div>{importValues === null ? 'Could not compare with the current translations.' : 'Comparing with the current translations…'}</div>
+                )}
               </div>
             )}
 
@@ -2057,45 +2073,37 @@ function Dashboard({ user }: { user: User }) {
               </Button>
               <Button
                 onClick={async () => {
-                  if (!selectedProject || !importPayload) return;
+                  if (!selectedProject || !importPayload || importIsEmpty) return;
+                  let saved = false;
                   try {
                     setImportBusy(true);
-                    if (clearBeforeImport) {
-                      // Remove all translations for the target language, keep keys and language
-                      await deleteMissingTranslations(selectedProject, importTargetLang, []);
-                    }
-                    // Build entries and honor import mode
-                    const baseEntries = Object.entries(importPayload).map(([key, value]) => ({ key, langCode: importTargetLang, value }));
-
-                    // Current values for the target language
-                    const currentMap: Record<string, string | null> = {};
-                    translations.forEach(row => {
-                      currentMap[row.key] = row.translations[importTargetLang]?.value ?? null;
-                    });
-
-                    let entries = baseEntries;
-                    if (importMode === 'add-only') {
-                      entries = baseEntries.filter(e => currentMap[e.key] == null);
-                    } else if (importMode === 'merge') {
-                      entries = baseEntries.filter(e => currentMap[e.key] !== (e.value ?? null));
-                    } else {
-                      // overwrite → keep all
-                    }
-                    await bulkUpsertTranslations(selectedProject, entries);
-                    if (deleteMissing) {
+                    const current = clearBeforeImport ? NO_VALUES : await fetchCurrentValues(selectedProject, importTargetLang);
+                    const { entries } = planImport(importPayload, current, importMode);
+                    await bulkUpsertTranslations(selectedProject, entries.map(entry => ({ ...entry, langCode: importTargetLang })));
+                    saved = true;
+                    // Clearing removes what the file does not contain, and only after the new values are
+                    // saved, so a failed import cannot leave the language empty.
+                    if (clearBeforeImport || deleteMissing) {
                       await deleteMissingTranslations(selectedProject, importTargetLang, Object.keys(importPayload));
                     }
                     await loadProjectData(selectedProject);
+                    resetImportFileState();
                     setIsImportOpen(false);
                     toast({ title: 'Import complete', description: 'Translations imported successfully.', variant: 'success' });
                   } catch (e) {
                     console.error(e);
-                    toast({ title: 'Import failed', description: 'Failed to import translations.', variant: 'error' });
+                    toast({
+                      title: 'Import failed',
+                      description: saved
+                        ? 'The new values were saved, but the import could not be completed.'
+                        : 'Failed to import translations.',
+                      variant: 'error',
+                    });
                   } finally {
                     setImportBusy(false);
                   }
                 }}
-                disabled={importBusy || !importPayload}
+                disabled={importBusy || !importPayload || importIsEmpty}
               >
                 {importBusy ? 'Importing…' : 'Apply import'}
               </Button>

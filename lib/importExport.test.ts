@@ -7,6 +7,8 @@ import {
   createLanguagesZip,
   decodeUnicodeEscapes,
   NestedKeyCollisionError,
+  parseImportFile,
+  planImport,
   serializeLanguageJson,
   setNested,
   toKeyToValueMap,
@@ -159,5 +161,56 @@ describe.skipIf(!catalogDirectory)('local QR Patrol catalogs', () => {
         expect(() => serializeLanguageJson(orderedRows, code, 'nested')).toThrow(NestedKeyCollisionError);
       }
     }
+  });
+});
+
+describe('planImport', () => {
+  const current = new Map([['same', 'Same'], ['changed', 'Old'], ['missing', null]]);
+  const payload = { same: 'Same', changed: 'New', missing: 'Filled', created: 'Created' };
+
+  it('add-only never replaces an existing value', () => {
+    expect(planImport(payload, current, 'add-only')).toEqual({
+      entries: [{ key: 'missing', value: 'Filled' }, { key: 'created', value: 'Created' }],
+      addCount: 2,
+      updateCount: 0,
+      unchangedCount: 2,
+    });
+  });
+
+  it('merge writes only differences', () => {
+    const plan = planImport(payload, current, 'merge');
+    expect(plan.entries.map(entry => entry.key)).toEqual(['changed', 'missing', 'created']);
+    expect(plan).toMatchObject({ addCount: 2, updateCount: 1, unchangedCount: 1 });
+  });
+
+  it('overwrite writes every entry', () => {
+    const plan = planImport(payload, current, 'overwrite');
+    expect(plan.entries).toHaveLength(4);
+    expect(plan).toMatchObject({ addCount: 2, updateCount: 1, unchangedCount: 1 });
+  });
+
+  it.each(['add-only', 'merge', 'overwrite'] as const)('%s writes everything into a cleared language', mode => {
+    expect(planImport(payload, new Map(), mode).entries).toHaveLength(4);
+  });
+
+  it('merge creates a new key without a value but skips a value that is already empty', () => {
+    expect(planImport({ missing: null, created: null }, current, 'merge').entries).toEqual([{ key: 'created', value: null }]);
+  });
+});
+
+describe('parseImportFile', () => {
+  it('reads nested objects and decodes escapes', () => {
+    expect(parseImportFile({ a: { b: 'caf\\u00e9', c: null }, d: 3, '': 'no key' }, 'fr')).toEqual({ 'a.b': 'café', 'a.c': null, d: '3' });
+  });
+
+  it('reads only the target language from an array of records', () => {
+    const records = [
+      { key: 'title', lang: 'FR', value: 'Titre' },
+      { key: 'title', lang: 'de', value: 'Titel' },
+      { key: 'any', value: 'Any' },
+      'not a record',
+    ];
+    expect(parseImportFile(records, 'fr')).toEqual({ title: 'Titre', any: 'Any' });
+    expect(parseImportFile(records, 'de')).toEqual({ title: 'Titel', any: 'Any' });
   });
 });

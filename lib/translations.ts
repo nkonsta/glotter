@@ -436,6 +436,10 @@ export async function bulkUpsertTranslations(
   if (typeof count !== 'number') {
     throw new Error('Translation bulk save did not return a count.');
   }
+  // The route skips entries whose language is no longer active.
+  if (count < entries.length) {
+    throw new Error(`Only ${count} of ${entries.length} translations were saved.`);
+  }
 
   return count;
 }
