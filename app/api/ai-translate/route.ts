@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { chunkArray, mapWithConcurrency } from '@/lib/batch';
 import { getSupabaseAdminClient } from '@/lib/serverSupabase';
 import { OpenAiProvider } from '../../../lib/ai/providers/openai';
 import type {
@@ -31,6 +32,8 @@ type MembershipRecord = {
   edit_languages?: unknown;
 };
 
+/** AI calls one request makes at the same time; override with AI_PROVIDER_CONCURRENCY. */
+const DEFAULT_PROVIDER_CONCURRENCY = 4;
 const NO_STORE_HEADERS = { 'Cache-Control': 'no-store' };
 
 function defaultErrorCode(status: number): AiErrorCode {
@@ -320,43 +323,49 @@ export async function POST(req: NextRequest) {
     const translations: AiTranslateResponseBody['translations'] = {};
     const failures: AiTranslationFailure[] = [];
     let firstProviderError: AiProviderError | null = null;
-    let stopProviderCalls = false;
+    // Set by an error that would also fail the remaining batches, which are then skipped.
+    let stopError: AiProviderError | null = null;
     let successCount = 0;
     let inputTokens = 0;
     let outputTokens = 0;
     let totalTokens = 0;
 
-    for (const lang of targetLanguages) {
-      const suggestions: AiSuggestedTranslation[] = [];
-      for (let start = 0; start < entries.length; start += batchSize) {
-        const slice = entries.slice(start, start + batchSize);
-        if (stopProviderCalls && firstProviderError) {
-          failures.push({
-            targetLanguage: lang,
-            keys: slice.map(entry => entry.key),
-            code: firstProviderError.code,
-            message: firstProviderError.message,
-            retryable: firstProviderError.retryable,
-          });
-          continue;
-        }
+    const batches = targetLanguages.flatMap((lang) =>
+      chunkArray(entries, batchSize).map((slice) => ({ lang, slice }))
+    );
+    const configuredConcurrency = Number(process.env.AI_PROVIDER_CONCURRENCY || DEFAULT_PROVIDER_CONCURRENCY);
+    const concurrency = Number.isInteger(configuredConcurrency) && configuredConcurrency > 0
+      ? configuredConcurrency
+      : DEFAULT_PROVIDER_CONCURRENCY;
 
-        try {
-          const result = await provider.translateBatch({
-            sourceLanguage,
-            targetLanguage: lang,
-            inputs: slice.map(entry => entry.text),
-            glossary: options?.glossary,
-            abortSignal: req.signal,
-          });
-          inputTokens += result.usage.inputTokens;
-          outputTokens += result.usage.outputTokens;
-          totalTokens += result.usage.totalTokens;
+    const results = await mapWithConcurrency(batches, concurrency, async ({ lang, slice }) => {
+      const toFailure = (error: AiProviderError): AiTranslationFailure => ({
+        targetLanguage: lang,
+        keys: slice.map(entry => entry.key),
+        code: error.code,
+        message: error.message,
+        retryable: error.retryable,
+      });
+      if (stopError) return { failure: toFailure(stopError) };
 
-          slice.forEach((entry, index) => {
+      try {
+        const result = await provider.translateBatch({
+          sourceLanguage,
+          targetLanguage: lang,
+          inputs: slice.map(entry => entry.text),
+          glossary: options?.glossary,
+          abortSignal: req.signal,
+        });
+        inputTokens += result.usage.inputTokens;
+        outputTokens += result.usage.outputTokens;
+        totalTokens += result.usage.totalTokens;
+        successCount += slice.length;
+
+        return {
+          suggestions: slice.map((entry, index): AiSuggestedTranslation => {
             const aiText = result.outputs[index];
             const placeholderCheck = validateSamePlaceholders(entry.text, aiText);
-            suggestions.push({
+            return {
               key: entry.key,
               text: entry.text,
               aiText,
@@ -364,24 +373,21 @@ export async function POST(req: NextRequest) {
               error: placeholderCheck.ok
                 ? undefined
                 : `Placeholder mismatch: missing ${placeholderCheck.missing.join(', ')} extra ${placeholderCheck.extra.join(', ')}`,
-            });
-            successCount += 1;
-          });
-        } catch (error: unknown) {
-          const providerError = toAiProviderError(error);
-          firstProviderError ??= providerError;
-          failures.push({
-            targetLanguage: lang,
-            keys: slice.map(entry => entry.key),
-            code: providerError.code,
-            message: providerError.message,
-            retryable: providerError.retryable,
-          });
-          stopProviderCalls = providerError.code !== 'provider_malformed_output';
-        }
+            };
+          }),
+        };
+      } catch (error: unknown) {
+        const providerError = toAiProviderError(error);
+        firstProviderError ??= providerError;
+        if (providerError.code !== 'provider_malformed_output') stopError ??= providerError;
+        return { failure: toFailure(providerError) };
       }
-      if (suggestions.length > 0) translations[lang] = suggestions;
-    }
+    });
+
+    results.forEach(({ suggestions, failure }, index) => {
+      if (failure) failures.push(failure);
+      if (suggestions) (translations[batches[index].lang] ??= []).push(...suggestions);
+    });
 
     logAi(failures.length > 0 ? 'warn' : 'info', 'request_completed', {
       request_id: reqId,
@@ -395,8 +401,9 @@ export async function POST(req: NextRequest) {
       partial: successCount > 0 && failures.length > 0,
     });
 
-    if (successCount === 0 && firstProviderError) {
-      return providerErrorResponse(firstProviderError, reqId);
+    const reportedError = stopError ?? firstProviderError;
+    if (successCount === 0 && reportedError) {
+      return providerErrorResponse(reportedError, reqId);
     }
 
     const response: AiTranslateResponseBody = { requestId: reqId, translations, failures };
