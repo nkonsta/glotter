@@ -42,6 +42,8 @@ export default function AllLanguagesPanel({
   // Text by project language id, only for languages the user typed in.
   const [drafts, setDrafts] = useState<ReadonlyMap<string, string>>(new Map());
   const [saving, setSaving] = useState(false);
+  // Shown next to the buttons, because a toast would cover them.
+  const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -65,6 +67,7 @@ export default function AllLanguagesPanel({
 
   async function handleSave() {
     setSaving(true);
+    setNotice(null);
     const failures: string[] = [];
     await mapWithConcurrency(changed, SAVE_CONCURRENCY, async (lang) => {
       const value = drafts.get(lang.id) ?? '';
@@ -84,11 +87,7 @@ export default function AllLanguagesPanel({
     setSaving(false);
 
     if (failures.length > 0) {
-      toast({
-        title: 'Save failed',
-        description: `${failures.join(' ')} Your text is still in the panel.`,
-        variant: 'error',
-      });
+      setNotice(`Save failed. ${failures.join(' ')}`);
       return;
     }
     toast({
@@ -103,7 +102,7 @@ export default function AllLanguagesPanel({
   function handleDismiss() {
     if (saving) return;
     if (changed.length > 0) {
-      toast({ title: 'Unsaved changes', description: 'Save or cancel to close the panel.', variant: 'info' });
+      setNotice('You have unsaved changes. Save or cancel to close the panel.');
       return;
     }
     onClose();
@@ -142,6 +141,7 @@ export default function AllLanguagesPanel({
                   value={drafts.get(lang.id) ?? savedValue(lang.id)}
                   onChange={(e) => {
                     const { value } = e.target;
+                    setNotice(null);
                     setDrafts((current) => new Map(current).set(lang.id, value));
                   }}
                   readOnly={!canEdit || saving}
@@ -155,7 +155,9 @@ export default function AllLanguagesPanel({
           })}
         </div>
       )}
-      <div className="sticky bottom-0 -mx-4 -mb-4 mt-4 flex justify-end gap-2 border-t border-border bg-surface-elevated px-4 py-3">
+      {/* The offset cancels the panel's bottom padding, so nothing shows below the bar. */}
+      <div className="sticky -bottom-4 -mx-4 -mb-4 mt-4 flex items-center justify-end gap-2 border-t border-border bg-surface-elevated px-4 py-3">
+        <p role="alert" className="mr-auto min-w-0 break-words text-sm text-danger">{notice}</p>
         <Button variant="outline" onClick={onClose} disabled={saving}>Cancel</Button>
         <Button onClick={handleSave} disabled={saving || changed.length === 0}>{saving ? 'Saving…' : 'Save'}</Button>
       </div>
