@@ -1,6 +1,10 @@
-import { supabase, TranslationRow, Project, ProjectLanguage } from './supabase';
+import { supabase, Translation, TranslationRow, Project, ProjectLanguage } from './supabase';
 import { fetchTranslationsGrid, type FetchTranslationsGridOptions, type GridLanguage } from './translationGrid';
 import type { ExportFormat } from './importExport';
+import { chunkArray, mapWithConcurrency } from './batch';
+
+const DELETE_BATCH_SIZE = 100;
+const DELETE_CONCURRENCY = 4;
 
 export type ProjectRole = 'owner' | 'member';
 
@@ -147,6 +151,21 @@ export async function updateTranslation(args: SaveTranslationArgs & { translatio
  */
 export async function createTranslation(args: SaveTranslationArgs): Promise<string> {
   return callTranslationSave(args);
+}
+
+export type KeyTranslation = Pick<Translation, 'id' | 'project_language_id' | 'value'>;
+
+/**
+ * Get the saved translations of one key, in every language the user can view
+ */
+export async function getKeyTranslations(keyId: string): Promise<KeyTranslation[]> {
+  const { data, error } = await supabase
+    .from('translations')
+    .select('id, project_language_id, value')
+    .eq('key_id', keyId);
+
+  if (error) throw error;
+  return data ?? [];
 }
 
 /**
@@ -381,6 +400,7 @@ export async function getKeyToIdMap(projectId: string, pageSize: number = 1000):
       .from('translation_keys')
       .select('id, key')
       .eq('project_id', projectId)
+      .order('key') // without a fixed order, pages can skip rows
       .range(from, from + pageSize - 1);
     if (error) throw error;
     const rows = (data ?? []) as Array<{ id: string; key: string }>;
@@ -396,8 +416,7 @@ export async function getKeyToIdMap(projectId: string, pageSize: number = 1000):
  */
 export async function bulkUpsertTranslations(
   projectId: string,
-  entries: Array<{ key: string; langCode: string; value: string | null }>,
-  chunkSize: number = 1000
+  entries: Array<{ key: string; langCode: string; value: string | null }>
 ): Promise<number> {
   if (entries.length === 0) return 0;
 
@@ -414,7 +433,7 @@ export async function bulkUpsertTranslations(
       'Content-Type': 'application/json',
       Authorization: `Bearer ${accessToken}`,
     },
-    body: JSON.stringify({ projectId, entries, chunkSize }),
+    body: JSON.stringify({ projectId, entries }),
   });
 
   let payload: unknown = null;
@@ -451,8 +470,7 @@ export async function bulkUpsertTranslations(
 export async function deleteMissingTranslations(
   projectId: string,
   langCode: string,
-  keepKeys: string[],
-  chunkSize: number = 1000
+  keepKeys: string[]
 ): Promise<number> {
   // Resolve language id
   const { data: langRow, error: langErr } = await supabase
@@ -472,16 +490,14 @@ export async function deleteMissingTranslations(
     .map(([, id]) => id);
   if (toDeleteKeyIds.length === 0) return 0;
 
-  let total = 0;
-  for (let i = 0; i < toDeleteKeyIds.length; i += chunkSize) {
-    const ids = toDeleteKeyIds.slice(i, i + chunkSize);
+  // The ids go into the URL, which has a length limit, so the batches are small and run in parallel.
+  await mapWithConcurrency(chunkArray(toDeleteKeyIds, DELETE_BATCH_SIZE), DELETE_CONCURRENCY, async (ids) => {
     const { error } = await supabase
       .from('translations')
       .delete()
       .eq('project_language_id', langRow.id)
       .in('key_id', ids);
     if (error) throw error;
-    total += ids.length;
-  }
-  return total;
+  });
+  return toDeleteKeyIds.length;
 }

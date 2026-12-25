@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { chunkArray, mapWithConcurrency } from '@/lib/batch';
 import { getSupabaseAdminClient } from '@/lib/serverSupabase';
 
 type BulkTranslationEntry = {
@@ -10,7 +11,6 @@ type BulkTranslationEntry = {
 type BulkSavePayload = {
   projectId: string;
   entries: BulkTranslationEntry[];
-  chunkSize?: number;
 };
 
 type MembershipRecord = {
@@ -18,7 +18,11 @@ type MembershipRecord = {
   edit_languages?: unknown;
 };
 
-const MAX_POSTGREST_BATCH_SIZE = 100;
+/** Lookups put their values in the URL, which has a length limit. */
+const LOOKUP_BATCH_SIZE = 100;
+/** Writes send rows in the request body, so batches can be larger. */
+const WRITE_BATCH_SIZE = 500;
+const LOOKUP_CONCURRENCY = 5;
 
 function isBulkSavePayload(payload: unknown): payload is BulkSavePayload {
   if (!payload || typeof payload !== 'object') {
@@ -28,16 +32,6 @@ function isBulkSavePayload(payload: unknown): payload is BulkSavePayload {
   const candidate = payload as Partial<Record<keyof BulkSavePayload, unknown>>;
 
   if (typeof candidate.projectId !== 'string' || !Array.isArray(candidate.entries)) {
-    return false;
-  }
-
-  const hasValidChunkSize =
-    candidate.chunkSize === undefined ||
-    (typeof candidate.chunkSize === 'number' &&
-      Number.isInteger(candidate.chunkSize) &&
-      candidate.chunkSize > 0);
-
-  if (!hasValidChunkSize) {
     return false;
   }
 
@@ -57,14 +51,6 @@ function isBulkSavePayload(payload: unknown): payload is BulkSavePayload {
 
 function unauthorized(message: string, status = 401) {
   return NextResponse.json({ error: message }, { status });
-}
-
-function chunkArray<T>(items: T[], chunkSize: number): T[][] {
-  const chunks: T[][] = [];
-  for (let i = 0; i < items.length; i += chunkSize) {
-    chunks.push(items.slice(i, i + chunkSize));
-  }
-  return chunks;
 }
 
 export async function POST(req: Request) {
@@ -115,38 +101,35 @@ export async function POST(req: Request) {
     return NextResponse.json({ count: 0 });
   }
 
-  const chunkSize = Math.min(payload.chunkSize ?? MAX_POSTGREST_BATCH_SIZE, MAX_POSTGREST_BATCH_SIZE);
-
-  const { data: adminMatch, error: adminError } = await supabaseAdmin
-    .from('platform_admins')
-    .select('user_id')
-    .eq('user_id', authUser.user.id)
-    .maybeSingle();
+  const [{ data: adminMatch, error: adminError }, { data: membershipData, error: membershipError }] = await Promise.all([
+    supabaseAdmin
+      .from('platform_admins')
+      .select('user_id')
+      .eq('user_id', authUser.user.id)
+      .maybeSingle(),
+    supabaseAdmin
+      .from('project_members')
+      .select('role, edit_languages')
+      .eq('project_id', projectId)
+      .eq('user_id', authUser.user.id)
+      .maybeSingle(),
+  ]);
 
   if (adminError) {
     return NextResponse.json({ error: 'Failed to verify admin access.' }, { status: 500 });
   }
 
   const isPlatformAdmin = Boolean(adminMatch);
-  let membership: MembershipRecord | null = null;
+  const membership = membershipData as MembershipRecord | null;
 
   if (!isPlatformAdmin) {
-    const { data, error: membershipError } = await supabaseAdmin
-      .from('project_members')
-      .select('role, edit_languages')
-      .eq('project_id', projectId)
-      .eq('user_id', authUser.user.id)
-      .maybeSingle();
-
     if (membershipError) {
       return NextResponse.json({ error: 'Failed to verify project membership.' }, { status: 500 });
     }
 
-    if (!data) {
+    if (!membership) {
       return unauthorized('Insufficient permissions.', 403);
     }
-
-    membership = data as MembershipRecord;
   }
 
   const isOwner = isPlatformAdmin || membership?.role === 'owner';
@@ -159,7 +142,7 @@ export async function POST(req: Request) {
   const uniqueLanguageCodes = Array.from(new Set(entries.map((entry) => entry.langCode)));
   const languageIdByCode: Record<string, string> = {};
 
-  for (const languageCodes of chunkArray(uniqueLanguageCodes, chunkSize)) {
+  for (const languageCodes of chunkArray(uniqueLanguageCodes, LOOKUP_BATCH_SIZE)) {
     const { data, error } = await supabaseAdmin
       .from('project_languages')
       .select('id, language_code')
@@ -183,76 +166,68 @@ export async function POST(req: Request) {
   }
 
   const uniqueKeys = Array.from(new Set(entries.map((entry) => entry.key)));
-  let keyIdByKey: Record<string, string> = {};
+  const keyIdByKey = new Map<string, string>();
+  const addKeyIds = (records: Array<{ id: string; key: string }>) => {
+    records.forEach((record) => keyIdByKey.set(record.key, record.id));
+  };
 
-  for (const keys of chunkArray(uniqueKeys, chunkSize)) {
-    const { data, error } = await supabaseAdmin
-      .from('translation_keys')
-      .select('id, key')
-      .eq('project_id', projectId)
-      .in('key', keys);
-
-    if (error) {
-      return NextResponse.json({ error: 'Failed to verify translation keys.' }, { status: 500 });
-    }
-
-    const rows = (data ?? []) as Array<{ id: string; key: string }>;
-    rows.forEach((row) => {
-      keyIdByKey[row.key] = row.id;
-    });
-  }
-
-  const missingKeys = uniqueKeys.filter((key) => !keyIdByKey[key]);
-  if (missingKeys.length > 0) {
-    if (!isOwner) {
-      return unauthorized('Only project owners can create translation keys.', 403);
-    }
-
-    for (const keys of chunkArray(missingKeys, chunkSize)) {
-      const { error } = await supabaseAdmin
-        .from('translation_keys')
-        .upsert(
-          keys.map((key) => ({ project_id: projectId, key })),
-          { onConflict: 'project_id,key' }
-        );
-
-      if (error) {
-        return NextResponse.json({ error: 'Failed to create translation keys.' }, { status: 500 });
-      }
-    }
-
-    keyIdByKey = {};
-    for (const keys of chunkArray(uniqueKeys, chunkSize)) {
+  try {
+    await mapWithConcurrency(chunkArray(uniqueKeys, LOOKUP_BATCH_SIZE), LOOKUP_CONCURRENCY, async (keys) => {
       const { data, error } = await supabaseAdmin
         .from('translation_keys')
         .select('id, key')
         .eq('project_id', projectId)
         .in('key', keys);
 
-      if (error) {
-        return NextResponse.json({ error: 'Failed to reload translation keys.' }, { status: 500 });
-      }
+      if (error) throw error;
+      addKeyIds(data ?? []);
+    });
+  } catch {
+    return NextResponse.json({ error: 'Failed to verify translation keys.' }, { status: 500 });
+  }
 
-      const rows = (data ?? []) as Array<{ id: string; key: string }>;
-      rows.forEach((row) => {
-        keyIdByKey[row.key] = row.id;
-      });
+  const missingKeys = uniqueKeys.filter((key) => !keyIdByKey.has(key));
+  if (missingKeys.length > 0 && !isOwner) {
+    return unauthorized('Only project owners can create translation keys.', 403);
+  }
+
+  for (const keys of chunkArray(missingKeys, WRITE_BATCH_SIZE)) {
+    // Also returns keys that someone else created since the lookup.
+    const { data, error } = await supabaseAdmin
+      .from('translation_keys')
+      .upsert(
+        keys.map((key) => ({ project_id: projectId, key })),
+        { onConflict: 'project_id,key' }
+      )
+      .select('id, key');
+
+    addKeyIds(data ?? []);
+    if (error || keys.some((key) => !keyIdByKey.has(key))) {
+      return NextResponse.json({ error: 'Failed to create translation keys.' }, { status: 500 });
     }
   }
 
   const timestamp = new Date().toISOString();
-  const rows = entries
-    .filter((entry) => keyIdByKey[entry.key] && languageIdByCode[entry.langCode])
-    .map((entry) => ({
-      key_id: keyIdByKey[entry.key],
-      project_language_id: languageIdByCode[entry.langCode],
-      value: entry.value,
-      updated_by: authUser.user.id,
-      updated_at: timestamp,
-    }));
+  const savable = entries.filter((entry) => keyIdByKey.has(entry.key) && languageIdByCode[entry.langCode]);
+  // One statement cannot write the same row twice, so the last entry for a cell wins.
+  const rowByCell = new Map(
+    savable.map((entry) => {
+      const keyId = keyIdByKey.get(entry.key)!;
+      const languageId = languageIdByCode[entry.langCode];
+      return [
+        `${keyId}:${languageId}`,
+        {
+          key_id: keyId,
+          project_language_id: languageId,
+          value: entry.value,
+          updated_by: authUser.user.id,
+          updated_at: timestamp,
+        },
+      ] as const;
+    })
+  );
 
-  let total = 0;
-  for (const chunk of chunkArray(rows, chunkSize)) {
+  for (const chunk of chunkArray(Array.from(rowByCell.values()), WRITE_BATCH_SIZE)) {
     const { error } = await supabaseAdmin
       .from('translations')
       .upsert(chunk, { onConflict: 'key_id,project_language_id' });
@@ -260,9 +235,7 @@ export async function POST(req: Request) {
     if (error) {
       return NextResponse.json({ error: error.message ?? 'Failed to save translations.' }, { status: 500 });
     }
-
-    total += chunk.length;
   }
 
-  return NextResponse.json({ count: total });
+  return NextResponse.json({ count: savable.length });
 }

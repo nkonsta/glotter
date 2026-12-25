@@ -11,6 +11,7 @@ import ManageProjectMembersDialog from '@/components/admin/ManageProjectMembersD
 import ProjectApiKeysDialog from '@/components/admin/ProjectApiKeysDialog';
 import UserManagementDialog from '@/components/admin/UserManagementDialog';
 import ChangePasswordDialog from '@/components/admin/ChangePasswordDialog';
+import AllLanguagesPanel from '@/components/AllLanguagesPanel';
 import TranslationGrid from '@/components/TranslationGrid';
 import { Button } from '@/components/ui/Button';
 import {
@@ -29,7 +30,6 @@ import { selectMissingSuggestions } from '@/lib/ai/missing';
 import { cn } from '@/lib/cn';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
-import { SidePanel } from '@/components/ui/SidePanel';
 import { Spinner } from '@/components/ui/Spinner';
 import { useToast } from '@/components/ui/Toast';
 import { Upload, Download, WandSparkles } from 'lucide-react';
@@ -264,8 +264,8 @@ function Dashboard({ user }: { user: User }) {
     } catch {}
   };
 
-  // The export route rejects languages outside the caller's view grant (403), so only offer those.
-  const exportableLanguages = useMemo(
+  // Languages the user may read; the export route rejects any other (403).
+  const viewableLanguages = useMemo(
     () => sortedLanguages.filter((lang) => allowedViewSet.has(lang.code)),
     [sortedLanguages, allowedViewSet]
   );
@@ -413,11 +413,14 @@ function Dashboard({ user }: { user: User }) {
   // Fetches only the visible columns the grid does not have yet. `grid.languages` is also
   // replaced by a project reload, which restarts a load that began before the change.
   const loadedLanguages = grid.languages;
+  // Cells saved while columns load; the fetched values may be older, so these are applied on top.
+  const savedDuringLoadRef = useRef<Array<{ keyId: string; langCode: string; saved: { translation_id: string; value: string } }>>([]);
   useEffect(() => {
     if (!selectedProject || pendingLanguages.length === 0) return;
     const controller = new AbortController();
     const { signal } = controller;
     const isFirstLoad = loadedLanguages.length === 0;
+    savedDuringLoadRef.current = [];
 
     const loadColumns = async () => {
       try {
@@ -431,7 +434,13 @@ function Dashboard({ user }: { user: User }) {
         });
         if (signal.aborted) return;
         // Skip rows fetched before a reload that replaced the grid.
-        setGrid(current => (current.languages === loadedLanguages ? addColumns(current, pendingLanguages, rows) : current));
+        const savedDuringLoad = savedDuringLoadRef.current;
+        setGrid(current => (current.languages === loadedLanguages
+          ? savedDuringLoad.reduce(
+              (next, { keyId, langCode, saved }) => setCell(next, keyId, langCode, saved),
+              addColumns(current, pendingLanguages, rows)
+            )
+          : current));
         setLoadingCount(null);
       } catch (err) {
         if (signal.aborted) return;
@@ -565,6 +574,7 @@ function Dashboard({ user }: { user: User }) {
   }, []);
 
   const handleTranslationSaved = useCallback((keyId: string, langCode: string, saved: { translation_id: string; value: string }) => {
+    savedDuringLoadRef.current.push({ keyId, langCode, saved });
     setGrid(current => setCell(current, keyId, langCode, saved));
     setEditedKeyIds(current => new Set(current).add(keyId));
   }, []);
@@ -910,8 +920,8 @@ function Dashboard({ user }: { user: User }) {
                     onClick={() => {
                       // Open Export Languages dialog directly
                       setExportError(null);
-                      setExportSelected(new Set(exportableLanguages.map(l => l.code))); // preselect all viewable
-                      const defaultFallback = exportableLanguages.find(l => l.code.toLowerCase() === 'en')?.code || exportableLanguages[0]?.code || FALLBACK_NONE;
+                      setExportSelected(new Set(viewableLanguages.map(l => l.code))); // preselect all viewable
+                      const defaultFallback = viewableLanguages.find(l => l.code.toLowerCase() === 'en')?.code || viewableLanguages[0]?.code || FALLBACK_NONE;
                       void chooseExportFallback(defaultFallback);
                       setIsExportOpen(true);
                     }}
@@ -1115,36 +1125,18 @@ function Dashboard({ user }: { user: User }) {
               allowAiActions={canUseAi}
             />
 
-          <SidePanel
-            open={panelOpen}
-            onOpenChange={setPanelOpen}
-            title={panelRow?.key ?? 'All Languages'}
-            description={panelRow ? 'Edit values for all languages' : undefined}
-          >
-            {panelRow && (
-              <div className="space-y-3">
-                {sortedLanguages.map((lang) => {
-                  const current = panelRow.translations[lang.code]?.value || '';
-                  return (
-                    <div key={lang.code}>
-                      <label className="block text-xs font-medium text-muted-foreground mb-1">
-                        {lang.code.toUpperCase()} {lang.name ? `(${lang.name})` : ''}
-                      </label>
-                      <textarea
-                        defaultValue={current}
-                        className="w-full p-2 text-sm border border-border rounded-md bg-surface focus:outline-none focus:ring-2 focus:ring-primary"
-                        rows={3}
-                      />
-                    </div>
-                  );
-                })}
-                <div className="flex justify-end gap-2 pt-2">
-                  <Button variant="outline" onClick={() => setPanelOpen(false)}>Close</Button>
-                  <Button onClick={() => setPanelOpen(false)}>Save</Button>
-                </div>
-              </div>
-            )}
-          </SidePanel>
+          {panelOpen && panelRow && (
+            <AllLanguagesPanel
+              key={panelRow.key_id}
+              projectId={selectedProject}
+              keyId={panelRow.key_id}
+              keyName={panelRow.key}
+              languages={viewableLanguages}
+              editableLanguages={editableLanguageSet}
+              onTranslationSaved={handleTranslationSaved}
+              onClose={() => setPanelOpen(false)}
+            />
+          )}
           </div>
         )}
       </main>
@@ -1859,7 +1851,7 @@ function Dashboard({ user }: { user: User }) {
                     <span className="font-medium">No fallback</span>
                     <span className="text-xs text-muted ml-2">(skip missing)</span>
                   </DropdownMenuItem>
-                  {exportableLanguages.map(l => (
+                  {viewableLanguages.map(l => (
                     <DropdownMenuItem key={l.code} onClick={() => {
                       void chooseExportFallback(l.code);
                     }}>
@@ -1879,7 +1871,7 @@ function Dashboard({ user }: { user: User }) {
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={() => setExportSelected(new Set(exportableLanguages.map(l => l.code)))}
+                  onClick={() => setExportSelected(new Set(viewableLanguages.map(l => l.code)))}
                 >
                   Select all
                 </Button>
@@ -1893,7 +1885,7 @@ function Dashboard({ user }: { user: User }) {
               </div>
             </div>
             <div className="grid grid-cols-2 gap-2 max-h-80 overflow-auto border border-border rounded-md p-2">
-              {exportableLanguages.map(l => {
+              {viewableLanguages.map(l => {
                 const checked = exportSelected.has(l.code);
                 return (
                   <label key={l.code} className="inline-flex items-center gap-2 text-sm cursor-pointer">

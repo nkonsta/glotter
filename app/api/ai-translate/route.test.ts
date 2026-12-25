@@ -283,6 +283,67 @@ describe('POST /api/ai-translate', () => {
     });
   });
 
+  it('translates batches in parallel up to the limit and keeps the entry order', async () => {
+    vi.stubEnv('AI_PROVIDER_CONCURRENCY', '3');
+    let active = 0;
+    let peak = 0;
+    mocks.translateBatch.mockImplementation(async ({ inputs }: { inputs: string[] }) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      // Later entries finish first.
+      await new Promise((resolve) => setTimeout(resolve, 12 - 2 * Number(inputs[0])));
+      active -= 1;
+      return { outputs: [`fr ${inputs[0]}`], usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } };
+    });
+
+    const response = await POST(request(validBody(
+      Array.from({ length: 6 }, (_, index) => ({ key: `key-${index}`, text: String(index) }))
+    )));
+
+    const body = await response.json();
+    expect(body.translations.fr.map((item: { aiText: string }) => item.aiText)).toEqual(['fr 0', 'fr 1', 'fr 2', 'fr 3', 'fr 4', 'fr 5']);
+    expect(peak).toBe(3);
+  });
+
+  it('stops calling the provider after an error that affects every batch', async () => {
+    vi.stubEnv('AI_PROVIDER_CONCURRENCY', '2');
+    mocks.translateBatch.mockRejectedValue(new AiProviderError('provider_authentication', 'Not configured.'));
+
+    const response = await POST(request(validBody(
+      Array.from({ length: 6 }, (_, index) => ({ key: `key-${index}`, text: String(index) }))
+    )));
+
+    expect(response.status).toBe(503);
+    expect(mocks.translateBatch).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the other batches when one returns malformed output', async () => {
+    mocks.translateBatch.mockImplementation(async ({ inputs }: { inputs: string[] }) => {
+      if (inputs[0] === '1') throw new AiProviderError('provider_malformed_output', 'Malformed.');
+      return { outputs: [`fr ${inputs[0]}`], usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } };
+    });
+
+    const response = await POST(request(validBody(
+      Array.from({ length: 6 }, (_, index) => ({ key: `key-${index}`, text: String(index) }))
+    )));
+
+    const body = await response.json();
+    expect(body.translations.fr.map((item: { key: string }) => item.key)).toEqual(['key-0', 'key-2', 'key-3', 'key-4', 'key-5']);
+    expect(body.failures).toMatchObject([{ keys: ['key-1'], code: 'provider_malformed_output' }]);
+  });
+
+  it('reports the error that stopped the request when every batch fails', async () => {
+    mocks.translateBatch.mockImplementation(async ({ inputs }: { inputs: string[] }) => {
+      if (inputs[0] === '1') throw new AiProviderError('provider_malformed_output', 'Malformed.');
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      throw new AiProviderError('provider_rate_limit', 'Busy.', { retryable: true, retryAfterSeconds: 7 });
+    });
+
+    const response = await POST(request(validBody([{ key: 'a', text: '0' }, { key: 'b', text: '1' }])));
+    expect(response.headers.get('retry-after')).toBe('7');
+    await expect(response.json()).resolves.toMatchObject({ error: { code: 'provider_rate_limit', retryable: true } });
+  });
+
   it('maps a complete provider authentication failure to a safe 503 response', async () => {
     mocks.translateBatch.mockRejectedValueOnce(new AiProviderError(
       'provider_authentication',
