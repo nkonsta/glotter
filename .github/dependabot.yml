@@ -1,0 +1,33 @@
+# Security updates ignore the cooldown and open as soon as an advisory is published.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    # Give compromised releases time to be caught before we install them.
+    cooldown:
+      default-days: 7
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
+    ignore:
+      # The plugins in eslint-config-next do not support ESLint 10 yet.
+      - dependency-name: eslint
+        update-types: ['version-update:semver-major']
+      # typescript-eslint only supports TypeScript below 6.1.
+      - dependency-name: typescript
+        update-types: ['version-update:semver-major']
+      # Matches the oldest Node.js version we support, see README.md.
+      - dependency-name: '@types/node'
+        update-types: ['version-update:semver-major']
+      # Version 1 removes the GitHub icon used on the landing page.
+      - dependency-name: lucide-react
+        update-types: ['version-update:semver-major']
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
