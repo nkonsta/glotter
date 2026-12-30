@@ -27,7 +27,8 @@ can see and edit which languages — all backed by Supabase.
 Next.js 16 (App Router) · React 19 · TypeScript · Supabase (Postgres + Auth) ·
 TanStack Table · Tailwind CSS v4 · Radix UI.
 
-**Requirements:** Node.js 22+ and a Supabase project (free tier is fine).
+**Requirements:** Node.js 22+ and a Supabase project (free tier is fine). Use Node.js 24
+(`nvm use`) when changing dependencies: npm 10 drops data from `package-lock.json`.
 
 ---
 
