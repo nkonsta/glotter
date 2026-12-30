@@ -78,4 +78,5 @@ database controls only while `AI_USAGE_LIMITS_ENABLED=false`.
 ## Audit references
 
 - [`audits/access_matrix.md`](./audits/access_matrix.md) defines the intended authorization contract.
+- [`schema/access-rules.test.ts`](./schema/access-rules.test.ts) checks that contract against the fresh-install schema as part of `npm test`.
 - [`audits/rls_policy_inventory.md`](./audits/rls_policy_inventory.md) records the deployed RLS audit and its validation history.

@@ -27,7 +27,7 @@ can see and edit which languages — all backed by Supabase.
 Next.js 16 (App Router) · React 19 · TypeScript · Supabase (Postgres + Auth) ·
 TanStack Table · Tailwind CSS v4 · Radix UI.
 
-**Requirements:** Node.js 20+ and a Supabase project (free tier is fine).
+**Requirements:** Node.js 22+ and a Supabase project (free tier is fine).
 
 ---
 
@@ -237,6 +237,10 @@ npm run typecheck
 npm test
 npm run build
 ```
+
+CI runs lint, tests, and the build on every pull request. `npm test` needs no
+database or credentials: the access-rule tests load the fresh-install schema
+into an in-process Postgres.
 
 Import/export regression tests run with `npm test`. To additionally validate
 private local English and French QR Patrol catalogs (1,774 keys each), without

@@ -14,6 +14,7 @@
 - `npm run build`: Production build (Turbopack).
 - `npm run start`: Run the production server.
 - `npm run lint`: Run ESLint (Next.js core-web-vitals + TypeScript).
+- `npm test`: Run the full Vitest suite. CI requires it to pass.
 
 Environment setup:
 - `cp env.example .env.local` and fill in Supabase values before running locally.
@@ -26,9 +27,14 @@ Environment setup:
 - Styling: Tailwind utility classes with shared helpers like `lib/cn`.
 
 ## Testing Guidelines
-- No automated test suite is configured yet.
-- Use `npm run lint` and follow the manual checklist in `README.md` for UI behavior.
-- If you add tests, keep them near the feature they cover and document how to run them.
+- Tests use Vitest and sit next to the code they cover as `*.test.ts` (`*.test.mjs` for scripts).
+  Run one area with `npm test -- <path>`.
+- Route tests use the fake client in `lib/testing/fakeSupabase.ts`. A new or changed API route needs
+  tests for callers who must be rejected: these routes use the service role, which bypasses RLS.
+- `db_setup/schema/access-rules.test.ts` runs the fresh-install schema in an in-process Postgres and
+  checks `db_setup/audits/access_matrix.md`. Update it with any change to policies, grants, or tables.
+  It does not run the files in `db_setup/patches/`.
+- React components and the sign-in flow have no automated tests; check UI changes by hand.
 
 ## Commit & Pull Request Guidelines
 - Commit messages follow simple conventional prefixes (e.g., `chore:`, `security:`) with a short summary.
