@@ -1,10 +1,10 @@
 'use client';
 
-import { memo, useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from 'react';
+import { memo, useState, useLayoutEffect, useMemo, useCallback, useRef } from 'react';
 import type { ReactNode } from 'react';
 import {
-  useReactTable,
-  getCoreRowModel,
+  useTable,
+  tableFeatures,
   flexRender,
   ColumnDef,
 } from '@tanstack/react-table';
@@ -19,6 +19,9 @@ import { useToast } from '@/components/ui/Toast';
 import { chunkAiTargetLanguages } from '@/lib/ai/limits';
 import { AiTranslateApiError, requestAiTranslations } from '@/lib/ai/client';
 import type { AiTranslateResponseBody } from '@/lib/ai/types';
+
+/** The grid only needs column headers and the basic row list, so no optional table features are registered. */
+const gridFeatures = tableFeatures({});
 
 const VIRTUALIZE_ABOVE_ROWS = 100;
 /** Height of a row whose texts fit on one line; other rows are measured once rendered. */
@@ -65,24 +68,26 @@ function TranslationGrid({ data, viewKey, languages, projectId, onOpenAllLanguag
     setEditingCell(null);
   }
 
-  useEffect(() => {
+  const [currentAllowRowSelection, setCurrentAllowRowSelection] = useState(allowRowSelection);
+  if (allowRowSelection !== currentAllowRowSelection) {
+    setCurrentAllowRowSelection(allowRowSelection);
     if (!allowRowSelection) {
       setSelectedKeyIds(new Set());
       setDeleteDialogOpen(false);
     }
-  }, [allowRowSelection]);
+  }
 
-  useEffect(() => {
+  const [currentAllowCellEditing, setCurrentAllowCellEditing] = useState(allowCellEditing);
+  if (allowCellEditing !== currentAllowCellEditing) {
+    setCurrentAllowCellEditing(allowCellEditing);
     if (!allowCellEditing) {
-      setEditingCell(null);
       setAiDialog({ open: false, keyId: null });
       setAiPreview(null);
-      return;
     }
-    if (editingCell && !editableLanguages.has(editingCell.col)) {
-      setEditingCell(null);
-    }
-  }, [allowCellEditing, editableLanguages, editingCell]);
+  }
+  if (editingCell && (!allowCellEditing || !editableLanguages.has(editingCell.col))) {
+    setEditingCell(null);
+  }
 
   const totalPages = Math.max(1, Math.ceil(data.length / pageSize));
   const currentPage = Math.min(requestedPage, totalPages);
@@ -169,10 +174,10 @@ function TranslationGrid({ data, viewKey, languages, projectId, onOpenAllLanguag
   }, [editableLanguages, languages]);
 
   // Column definitions describe the headers; TranslationGridRow renders the cells so rows can be memoized.
-  const columns = useMemo<ColumnDef<TranslationRow, unknown>[]>(() => [
+  const columns = useMemo<ColumnDef<typeof gridFeatures, TranslationRow, unknown>[]>(() => [
     ...(allowRowSelection ? [{ id: 'select' }] : []),
     { id: 'key', header: 'Key' },
-    ...languages.map((lang): ColumnDef<TranslationRow, unknown> => ({
+    ...languages.map((lang): ColumnDef<typeof gridFeatures, TranslationRow, unknown> => ({
       id: `lang:${lang.code}`,
       header: () => (
         <div className="text-center">
@@ -183,12 +188,11 @@ function TranslationGrid({ data, viewKey, languages, projectId, onOpenAllLanguag
     })),
   ], [allowRowSelection, languages]);
 
-  // eslint-disable-next-line react-hooks/incompatible-library -- only affects the React Compiler, which is not enabled
-  const table = useReactTable({
+  const table = useTable({
+    features: gridFeatures,
     data: paginatedData,
     columns,
     getRowId: row => row.key_id,
-    getCoreRowModel: getCoreRowModel(),
   });
   const rows = table.getRowModel().rows;
 
