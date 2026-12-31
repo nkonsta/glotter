@@ -6,7 +6,7 @@ const { getSession, from } = vi.hoisted(() => ({
 }));
 vi.mock('./supabase', () => ({ supabase: { auth: { getSession }, from } }));
 
-import { deleteMissingTranslations, ExportRequestError, exportProjectTranslations } from './translations';
+import { deleteMissingTranslations, deleteTranslationKeys, ExportRequestError, exportProjectTranslations } from './translations';
 
 describe('exportProjectTranslations', () => {
   const originalFetch = globalThis.fetch;
@@ -143,5 +143,63 @@ describe('deleteMissingTranslations', () => {
   it('reports a failed delete', async () => {
     setup(10, new Error('boom'));
     await expect(deleteMissingTranslations('project-1', 'fr', [])).rejects.toThrow('boom');
+  });
+});
+
+describe('deleteTranslationKeys', () => {
+  const keyIds = (count: number) => Array.from({ length: count }, (_, index) => `id-${index}`);
+
+  /** Answers each delete with `respond`, given the ids and the position of the request. */
+  function setup(respond: (ids: string[], request: number) => Promise<{ error: Error | null }>) {
+    const requests: string[][] = [];
+    from.mockImplementation((table: string) => ({
+      delete: () => ({
+        in: (column: string, ids: string[]) => {
+          expect([table, column]).toEqual(['translation_keys', 'id']);
+          requests.push(ids);
+          return respond(ids, requests.length - 1);
+        },
+      }),
+    }));
+    return requests;
+  }
+
+  it('deletes every key once, in batches that fit in a URL', async () => {
+    const requests = setup(async () => ({ error: null }));
+    const ids = keyIds(450);
+
+    await expect(deleteTranslationKeys(ids)).resolves.toEqual({ deletedIds: ids, error: null });
+    expect(requests.map((batch) => batch.length)).toEqual([100, 100, 100, 100, 50]);
+    expect(requests.flat()).toEqual(ids);
+  });
+
+  it('sends a small delete as one request, and none for no keys', async () => {
+    const requests = setup(async () => ({ error: null }));
+
+    await expect(deleteTranslationKeys(['a', 'b'])).resolves.toEqual({ deletedIds: ['a', 'b'], error: null });
+    await expect(deleteTranslationKeys([])).resolves.toEqual({ deletedIds: [], error: null });
+    expect(requests).toEqual([['a', 'b']]);
+  });
+
+  it.each([
+    ['returns an error', async () => ({ error: new Error('boom') })],
+    ['throws', async () => { throw new Error('boom'); }],
+  ])('reports what was deleted when a batch %s, including batches that finish later', async (_name, fail) => {
+    const requests = setup(async (_ids, request) => {
+      if (request === 1) return fail();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return { error: null };
+    });
+    const ids = keyIds(600);
+
+    const result = await deleteTranslationKeys(ids);
+    expect(result.error).toEqual(new Error('boom'));
+    expect(result.deletedIds).toEqual([...ids.slice(0, 100), ...ids.slice(200)]);
+    expect(requests).toHaveLength(6);
+  });
+
+  it('reports no deleted keys when every batch fails', async () => {
+    setup(async () => ({ error: new Error('boom') }));
+    await expect(deleteTranslationKeys(keyIds(250))).resolves.toEqual({ deletedIds: [], error: new Error('boom') });
   });
 });

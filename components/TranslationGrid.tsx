@@ -281,19 +281,26 @@ function TranslationGrid({ data, viewKey, languages, projectId, onOpenAllLanguag
   async function confirmBulkDelete() {
     if (!allowRowSelection) return;
     const keyIds = selectedRows.map(row => row.key_id);
-    try {
-      setSubmitting(true);
-      await deleteTranslationKeys(keyIds);
-      setSelectedKeyIds(new Set());
-      onDeletedKeys?.(keyIds);
-      setDeleteDialogOpen(false);
-    } catch (e) {
-      console.error(e);
-      setDeleteDialogOpen(false);
-      toast({ title: 'Delete failed', description: 'Failed to delete selected keys', variant: 'error' });
-    } finally {
-      setSubmitting(false);
+    setSubmitting(true);
+    const { deletedIds, error } = await deleteTranslationKeys(keyIds);
+    // Some batches can succeed when others fail: drop what was deleted and keep the rest selected for a retry.
+    setSelectedKeyIds(prev => {
+      const next = new Set(prev);
+      deletedIds.forEach(id => next.delete(id));
+      return next;
+    });
+    onDeletedKeys?.(deletedIds);
+    if (error) {
+      console.error(error);
+      const failed = keyIds.length - deletedIds.length;
+      toast({
+        title: 'Delete failed',
+        description: `Failed to delete ${failed} of ${keyIds.length} selected key${keyIds.length === 1 ? '' : 's'}`,
+        variant: 'error',
+      });
     }
+    setDeleteDialogOpen(false);
+    setSubmitting(false);
   }
 
   const handleBulkExport = () => {

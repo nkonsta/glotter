@@ -183,18 +183,32 @@ export async function createTranslationKey(projectId: string, key: string): Prom
 }
 
 /**
- * Delete translation keys by id (cascades to translations via FK)
+ * Delete translation keys by id (cascades to translations via FK).
+ *
+ * The ids are sent in batches, so some can be deleted while others fail. This
+ * waits for every batch and never rejects: `deletedIds` lists the keys that are
+ * gone, and `error` is the first failure, or null when all were deleted.
  */
 export async function deleteTranslationKeys(
   keyIds: string[]
-): Promise<void> {
-  if (keyIds.length === 0) return;
-  const { error } = await supabase
-    .from('translation_keys')
-    .delete()
-    .in('id', keyIds);
-
-  if (error) throw error;
+): Promise<{ deletedIds: string[]; error: unknown }> {
+  // The ids go into the URL, which has a length limit, so the batches are small and run in parallel.
+  const results = await mapWithConcurrency(chunkArray(keyIds, DELETE_BATCH_SIZE), DELETE_CONCURRENCY, async (ids) => {
+    // Failures are returned, not thrown: a throw would reject while other batches are still deleting.
+    try {
+      const { error } = await supabase
+        .from('translation_keys')
+        .delete()
+        .in('id', ids);
+      return { ids, error: error as unknown };
+    } catch (error) {
+      return { ids, error };
+    }
+  });
+  return {
+    deletedIds: results.flatMap(({ ids, error }) => (error ? [] : ids)),
+    error: results.find(({ error }) => error)?.error ?? null,
+  };
 }
 
 /**
